@@ -877,7 +877,8 @@ def test_20_page_fast_path_and_simple_query_skips_decomposer(tmp_path: Path) -> 
         auth_required=False,
     )
     assert settings.fast_full_doc_max_pages == 20
-    assert settings.fast_full_doc_max_chars == 48000
+    assert settings.fast_full_doc_max_chars == 55000
+    assert settings.enable_reranker is False
     assert settings.reranker_candidate_k == 15
     assert settings.reranker_top_k == 8
 

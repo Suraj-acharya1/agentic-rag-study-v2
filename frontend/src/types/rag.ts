@@ -25,6 +25,8 @@ export interface DocumentItem {
   ocr_pages: number[];
   warnings: string[];
   created_at: string;
+  ready_for_chat?: boolean;
+  indexed_vectors?: boolean;
 }
 
 export interface UploadResponse {
@@ -37,6 +39,8 @@ export interface UploadResponse {
   scanned_pages: number[];
   ocr_pages: number[];
   warnings: string[];
+  ready_for_chat?: boolean;
+  indexed_vectors?: boolean;
 }
 
 export interface UploadJobStatus {
@@ -48,11 +52,14 @@ export interface UploadJobStatus {
     | "queued"
     | "parsing"
     | "chunking"
+    | "ready_for_chat"
     | "indexing"
     | "completed"
     | "failed";
   stage: string;
   progress: number;
+  ready_for_chat?: boolean;
+  indexed_vectors?: boolean;
   result?: UploadResponse | null;
   error?: string | null;
 }
@@ -74,6 +81,29 @@ export interface WeakAreaItem {
   priority: number;
 }
 
+export interface RagasModelScores {
+  embedding: string;
+  llm: string;
+  faithfulness: number;
+  context_precision: number;
+  context_recall: number;
+  page_hit_at_5: number;
+}
+
+export interface RagasBenchmarkSummary {
+  evaluated_at: string;
+  sample_count: number;
+  mode?: string;
+  base_model: RagasModelScores;
+  finetuned_model: RagasModelScores;
+  deltas: {
+    faithfulness: number;
+    context_precision: number;
+    context_recall: number;
+    page_hit_at_5: number;
+  };
+}
+
 export interface EvaluationMetrics {
   avg_citation_confidence: number;
   groundedness_rate: number;
@@ -81,6 +111,7 @@ export interface EvaluationMetrics {
   thumbs_up: number;
   thumbs_down: number;
   feedback_total: number;
+  ragas_benchmark?: RagasBenchmarkSummary | null;
 }
 
 export interface DashboardSummary {

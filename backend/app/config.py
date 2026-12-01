@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     gemini_api_key: Optional[str] = None
     ollama_host: str = "http://localhost:11434"
     embedding_provider: str = "local"  # local | gemini
-    embedding_model: str = "BAAI/bge-m3"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
 
     data_dir: Path = BACKEND_DIR / "data"
     database_url: Optional[str] = None
@@ -58,13 +58,15 @@ class Settings(BaseSettings):
     smart_groq_models: str = "openai/gpt-oss-120b"
     smart_gemini_models: str = "gemini-3.8-flash,gemini-3.5-flash-lite"
     ollama_model: str = "qwen3:8b"
-    enable_reranker: bool = True
+    enable_reranker: bool = False
+    enable_llm_rerank: bool = True
     enable_startup_warmup: bool = True
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
     reranker_candidate_k: int = 15
     reranker_top_k: int = 8
     fast_full_doc_max_pages: int = 20
-    fast_full_doc_max_chars: int = 48000
+    fast_full_doc_max_chars: int = 55000
+    retrieval_timeout_s: float = 10.0
     max_crag_retries: int = 2
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 

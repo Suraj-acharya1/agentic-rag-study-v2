@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -12,6 +13,7 @@ from app.agent.llm_router import (
     LLMMode,
     LLMRouter,
     ProviderPreference,
+    _is_configured_key,
     _is_fallback_error,
     sanitize_error_message,
 )
@@ -154,7 +156,9 @@ class AgenticRAGGraph:
         rerank_top_k: int = 8,
         max_retries: int = 2,
         fast_full_doc_max_pages: int = 20,
-        fast_full_doc_max_chars: int = 48000,
+        fast_full_doc_max_chars: int = 55000,
+        retrieval_timeout_s: float = 10.0,
+        enable_llm_rerank: bool = True,
     ) -> None:
         self.sqlite_store = sqlite_store
         self.indexer = indexer
@@ -165,6 +169,8 @@ class AgenticRAGGraph:
         self.max_retries = max_retries
         self.fast_full_doc_max_pages = fast_full_doc_max_pages
         self.fast_full_doc_max_chars = fast_full_doc_max_chars
+        self.retrieval_timeout_s = max(1.0, float(retrieval_timeout_s))
+        self.enable_llm_rerank = enable_llm_rerank
         self.graph = self._compile_graph()
 
     def _compile_graph(self):
@@ -222,8 +228,12 @@ class AgenticRAGGraph:
         user_id = state.get("user_id")
         attached_ids = self._effective_attached_ids(state)
         query = state.get("query", "")
+        target_subject = state.get("target_subject")
         all_docs = self.sqlite_store.list_documents(
-            subject=state.get("target_subject"), user_id=user_id
+            subject=target_subject, user_id=user_id
+        )
+        fast_path_enabled = (
+            self.fast_full_doc_max_pages != 0 and self.fast_full_doc_max_chars > 0
         )
 
         if attached_ids:
@@ -235,9 +245,14 @@ class AgenticRAGGraph:
             if attached_docs:
                 if _TWO_HOP_QUERY_RE.search(query):
                     return "two_hop_retriever"
-                attached_pages = sum(d.page_count for d in attached_docs)
-                if attached_pages <= self.fast_full_doc_max_pages or _OVERVIEW_QUERY_RE.search(query):
+                if _OVERVIEW_QUERY_RE.search(query):
                     return "full_doc_loader"
+                if fast_path_enabled:
+                    attached_chars = self.sqlite_store.get_scoped_char_count(
+                        doc_ids=attached_ids, user_id=user_id
+                    )
+                    if attached_chars <= self.fast_full_doc_max_chars:
+                        return "full_doc_loader"
                 return "query_decomposer"
 
         if not all_docs:
@@ -246,11 +261,15 @@ class AgenticRAGGraph:
         if _TWO_HOP_QUERY_RE.search(query):
             return "two_hop_retriever"
 
-        total_pages = sum(d.page_count for d in all_docs)
-        if total_pages <= self.fast_full_doc_max_pages:
-            return "full_doc_loader"
         if _OVERVIEW_QUERY_RE.search(query):
             return "full_doc_loader"
+
+        if fast_path_enabled:
+            scoped_chars = self.sqlite_store.get_scoped_char_count(
+                subject=target_subject, user_id=user_id
+            )
+            if scoped_chars <= self.fast_full_doc_max_chars:
+                return "full_doc_loader"
         return "query_decomposer"
 
     def _load_ordered_parents_as_passages(
@@ -338,13 +357,15 @@ class AgenticRAGGraph:
 
         # If no PDF was explicitly attached, run an initial hybrid pass for Hop 1 context
         if not hop1_passages:
-            initial_hits = self.indexer.search(
+            initial_hits = await self._safe_hybrid_search(
                 query=state["query"],
                 subject=target_subject,
+                doc_id=None,
                 top_k=self.candidate_k,
                 user_id=user_id,
             )
-            hop1_passages = self.reranker.rerank(
+            hop1_passages = await asyncio.to_thread(
+                self.reranker.rerank,
                 query=state["query"],
                 candidates=initial_hits,
                 top_k=4,
@@ -390,7 +411,7 @@ class AgenticRAGGraph:
         # Hop 2: Search across ALL uploaded PDFs in subject (prioritizing non-attached PDFs)
         merged_hits: dict[str, HybridSearchResult] = {}
         for concept_query in extracted_concepts:
-            hits = self.indexer.search(
+            hits = await self._safe_hybrid_search(
                 query=concept_query,
                 subject=target_subject,
                 doc_id=None,
@@ -407,7 +428,8 @@ class AgenticRAGGraph:
         other_hits = [h for h in all_hits if h.doc_id not in attached_set]
         hop2_candidates = (other_hits if other_hits else all_hits)[: self.candidate_k]
 
-        reranked_hop2 = self.reranker.rerank(
+        reranked_hop2 = await asyncio.to_thread(
+            self.reranker.rerank,
             query=" ".join(extracted_concepts),
             candidates=hop2_candidates,
             top_k=20,
@@ -676,13 +698,49 @@ class AgenticRAGGraph:
             logger.warning("query_decomposer fallback to original query (%s)", exc)
         return {"sub_queries": [query]}
 
+    async def _safe_hybrid_search(
+        self,
+        *,
+        query: str,
+        subject: Optional[str],
+        doc_id: Optional[str],
+        top_k: int,
+        user_id: Optional[str],
+    ) -> list[HybridSearchResult]:
+        """Run hybrid search in a worker thread with a strict timeout, falling back to instant BM25."""
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.indexer.search,
+                    query=query,
+                    subject=subject,
+                    doc_id=doc_id,
+                    top_k=top_k,
+                    user_id=user_id,
+                ),
+                timeout=self.retrieval_timeout_s,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Hybrid retrieval timed out or errored (%s); falling back to fast SQLite BM25.",
+                exc,
+            )
+            return await asyncio.to_thread(
+                self.indexer.search_bm25_only,
+                query=query,
+                subject=subject,
+                doc_id=doc_id,
+                top_k=top_k,
+                user_id=user_id,
+            )
+
     async def _hybrid_retriever(self, state: AgentState) -> dict[str, Any]:
         sub_queries = state.get("sub_queries") or [state["query"]]
         merged: dict[str, HybridSearchResult] = {}
         user_id = state.get("user_id")
 
         for sq in sub_queries:
-            hits = self.indexer.search(
+            hits = await self._safe_hybrid_search(
                 query=sq,
                 subject=state.get("target_subject"),
                 doc_id=state.get("doc_id"),
@@ -703,12 +761,52 @@ class AgenticRAGGraph:
 
     async def _reranker_node(self, state: AgentState) -> dict[str, Any]:
         candidates = state.get("candidates") or []
-        passages = self.reranker.rerank(
+        user_id = state.get("user_id")
+        if not candidates:
+            return {"passages": []}
+
+        if self.reranker.enable_reranker:
+            try:
+                passages = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self.reranker.rerank,
+                        query=state["query"],
+                        candidates=candidates,
+                        top_k=self.rerank_top_k,
+                        max_candidates=self.candidate_k,
+                        user_id=user_id,
+                    ),
+                    timeout=self.retrieval_timeout_s,
+                )
+                return {"passages": passages}
+            except Exception as exc:
+                logger.warning("Reranker timed out or failed (%s); using fast RRF order.", exc)
+
+        # Lightweight ~0.4s Groq listwise rerank when heavy CPU ONNX reranker is disabled
+        if (
+            self.enable_llm_rerank
+            and _is_configured_key(getattr(self.llm_router, "groq_api_key", None))
+            and state.get("mode") != "offline"
+            and state.get("provider") not in ("gemini", "ollama")
+            and len(candidates) > 1
+        ):
+            passages = await self.reranker.rerank_with_llm(
+                query=state["query"],
+                candidates=candidates,
+                llm_router=self.llm_router,
+                top_k=self.rerank_top_k,
+                max_candidates=min(12, self.candidate_k),
+                user_id=user_id,
+            )
+            return {"passages": passages}
+
+        passages = await asyncio.to_thread(
+            self.reranker.rerank,
             query=state["query"],
             candidates=candidates,
             top_k=self.rerank_top_k,
             max_candidates=self.candidate_k,
-            user_id=state.get("user_id"),
+            user_id=user_id,
         )
         return {"passages": passages}
 

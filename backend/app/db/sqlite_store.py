@@ -33,6 +33,8 @@ class DocumentRecord:
     warnings: list[str]
     created_at: str
     user_id: str = "default"
+    ready_for_chat: bool = True
+    indexed_vectors: bool = True
 
 
 @dataclass
@@ -147,6 +149,8 @@ class SQLiteStore:
                     scanned_pages TEXT NOT NULL DEFAULT '[]',
                     ocr_pages TEXT NOT NULL DEFAULT '[]',
                     warnings TEXT NOT NULL DEFAULT '[]',
+                    ready_for_chat INTEGER NOT NULL DEFAULT 1,
+                    indexed_vectors INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
 
@@ -292,9 +296,11 @@ class SQLiteStore:
                 """
             )
 
-            # Idempotent migrations for existing Sprint 1 SQLite files
+            # Idempotent migrations for existing Sprint 1-3 SQLite files
             for tbl in ("documents", "parent_chunks", "child_chunks", "shares"):
                 self._ensure_column(conn, tbl, "user_id", "TEXT NOT NULL DEFAULT 'default'")
+            self._ensure_column(conn, "documents", "ready_for_chat", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "documents", "indexed_vectors", "INTEGER NOT NULL DEFAULT 1")
 
             conn.executescript(
                 """
@@ -385,6 +391,8 @@ class SQLiteStore:
         ocr_pages: Sequence[int] = (),
         warnings: Sequence[str] = (),
         user_id: str = "default",
+        ready_for_chat: bool = True,
+        indexed_vectors: bool = True,
     ) -> DocumentRecord:
         created_at = datetime.now(timezone.utc).isoformat()
         scanned_list = list(scanned_pages)
@@ -403,8 +411,8 @@ class SQLiteStore:
                 """
                 INSERT INTO documents (
                     doc_id, user_id, file_name, subject, file_path, page_count,
-                    scanned_pages, ocr_pages, warnings, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    scanned_pages, ocr_pages, warnings, ready_for_chat, indexed_vectors, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc_id,
@@ -416,6 +424,8 @@ class SQLiteStore:
                     json.dumps(scanned_list),
                     json.dumps(ocr_list),
                     json.dumps(warnings_list),
+                    1 if ready_for_chat else 0,
+                    1 if indexed_vectors else 0,
                     created_at,
                 ),
             )
@@ -431,7 +441,67 @@ class SQLiteStore:
             warnings=warnings_list,
             created_at=created_at,
             user_id=user_id,
+            ready_for_chat=ready_for_chat,
+            indexed_vectors=indexed_vectors,
         )
+
+    def mark_document_indexed(
+        self,
+        doc_id: str,
+        user_id: Optional[str] = None,
+        *,
+        ready_for_chat: bool = True,
+        indexed_vectors: bool = True,
+    ) -> None:
+        with self._connect() as conn:
+            if user_id:
+                conn.execute(
+                    """
+                    UPDATE documents
+                    SET ready_for_chat = ?, indexed_vectors = ?
+                    WHERE doc_id = ? AND user_id = ?
+                    """,
+                    (1 if ready_for_chat else 0, 1 if indexed_vectors else 0, doc_id, user_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE documents
+                    SET ready_for_chat = ?, indexed_vectors = ?
+                    WHERE doc_id = ?
+                    """,
+                    (1 if ready_for_chat else 0, 1 if indexed_vectors else 0, doc_id),
+                )
+
+    def get_scoped_char_count(
+        self,
+        *,
+        doc_ids: Optional[Sequence[str]] = None,
+        subject: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if doc_ids:
+            unique_ids = list(dict.fromkeys(d for d in doc_ids if d))
+            if unique_ids:
+                placeholders = ",".join("?" for _ in unique_ids)
+                clauses.append(f"doc_id IN ({placeholders})")
+                params.extend(unique_ids)
+        elif subject and subject.strip() and subject.strip().lower() != "all":
+            clauses.append("subject = ?")
+            params.append(subject.strip())
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT COALESCE(SUM(LENGTH(content)), 0) FROM parent_chunks {where_sql}",
+                params,
+            ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
 
     def save_parent_chunks(
         self,
@@ -1590,6 +1660,23 @@ class SQLiteStore:
             round((grounded_total / total_eval) * 100.0, 1) if total_eval > 0 else 100.0
         )
 
+        ragas_benchmark: Optional[dict[str, Any]] = None
+        repo_ragas = (
+            Path(__file__).resolve().parents[3]
+            / "ml_finetuning"
+            / "data"
+            / "ragas_eval_summary.json"
+        )
+        for candidate in (self.db_path.parent / "ragas_eval_summary.json", repo_ragas):
+            if candidate.exists():
+                try:
+                    loaded = json.loads(candidate.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and "finetuned_model" in loaded:
+                        ragas_benchmark = loaded
+                        break
+                except Exception:
+                    pass
+
         return {
             "subjects": subjects,
             "streak_days": streak_days,
@@ -1610,6 +1697,7 @@ class SQLiteStore:
                 "thumbs_up": thumbs_up,
                 "thumbs_down": thumbs_down,
                 "feedback_total": thumbs_up + thumbs_down,
+                "ragas_benchmark": ragas_benchmark,
             },
         }
 
@@ -1680,6 +1768,7 @@ class SQLiteStore:
 
     @staticmethod
     def _row_to_document(row: sqlite3.Row) -> DocumentRecord:
+        keys = row.keys()
         return DocumentRecord(
             doc_id=row["doc_id"],
             file_name=row["file_name"],
@@ -1690,7 +1779,9 @@ class SQLiteStore:
             ocr_pages=json.loads(row["ocr_pages"]),
             warnings=json.loads(row["warnings"]),
             created_at=row["created_at"],
-            user_id=str(row["user_id"]) if "user_id" in row.keys() else "default",
+            user_id=str(row["user_id"]) if "user_id" in keys else "default",
+            ready_for_chat=bool(row["ready_for_chat"]) if "ready_for_chat" in keys else True,
+            indexed_vectors=bool(row["indexed_vectors"]) if "indexed_vectors" in keys else True,
         )
 
     @staticmethod

@@ -254,6 +254,57 @@ export function DashboardView({
                   </div>
                 </div>
               </div>
+
+              {evalMetrics.ragas_benchmark ? (
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-[var(--text-primary)]">
+                      RAGAS Eval: Base vs. Fine-Tuned ({evalMetrics.ragas_benchmark.sample_count} Qs)
+                    </span>
+                    <span className="font-mono-code text-[10px] text-[var(--accent-blue)]">
+                      {evalMetrics.ragas_benchmark.finetuned_model.llm}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                    {(
+                      [
+                        ["Faithfulness", "faithfulness"],
+                        ["Ctx Precision", "context_precision"],
+                        ["Ctx Recall", "context_recall"],
+                        ["Page Hit@5", "page_hit_at_5"],
+                      ] as const
+                    ).map(([label, key]) => {
+                      const bm = evalMetrics.ragas_benchmark!;
+                      const ftVal = Math.round(bm.finetuned_model[key] * 100);
+                      const delta = Math.round(bm.deltas[key] * 100);
+                      return (
+                        <div
+                          key={key}
+                          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                        >
+                          <div className="text-[10px] text-[var(--text-muted)]">
+                            {label}
+                          </div>
+                          <div className="mt-0.5 flex items-baseline justify-between gap-1 font-semibold text-[var(--text-primary)]">
+                            <span>{ftVal}%</span>
+                            <span
+                              className={`text-[10px] ${
+                                delta >= 0 ? "text-emerald-500" : "text-rose-500"
+                              }`}
+                            >
+                              {delta >= 0 ? `+${delta}%` : `${delta}%`}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Run <code className="font-mono-code text-[var(--text-primary)]">python ml_finetuning/evaluate_ragas.py</code> to compare Base vs. Fine-Tuned Faithfulness, Context Precision, Recall &amp; Page Hit@5 here.
+                </p>
+              )}
             </div>
           </section>
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -532,6 +533,7 @@ class HybridIndexer:
         self.collection_name = collection_name
         self.rrf_k = rrf_k
         self._payload_indexes_ensured = False
+        self._qdrant_lock = threading.RLock()
 
         if self.qdrant_mode == "cloud":
             clean_url = (qdrant_url or "").strip()
@@ -563,18 +565,19 @@ class HybridIndexer:
         user_id: Optional[str] = None,
     ) -> None:
         """Delete all indexed points belonging to `doc_id` (scoped to `user_id` when given)."""
-        if not self.client.collection_exists(self.collection_name):
-            return
-        must_conditions = [FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
-        if user_id:
-            must_conditions.append(
-                FieldCondition(key="user_id", match=MatchValue(value=user_id))
+        with self._qdrant_lock:
+            if not self.client.collection_exists(self.collection_name):
+                return
+            must_conditions = [FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+            if user_id:
+                must_conditions.append(
+                    FieldCondition(key="user_id", match=MatchValue(value=user_id))
+                )
+            self.client.delete(
+                collection_name=self.collection_name,
+                points_selector=FilterSelector(filter=Filter(must=must_conditions)),
+                wait=True,
             )
-        self.client.delete(
-            collection_name=self.collection_name,
-            points_selector=FilterSelector(filter=Filter(must=must_conditions)),
-            wait=True,
-        )
 
     def rename_subject(
         self,
@@ -583,24 +586,25 @@ class HybridIndexer:
         user_id: Optional[str] = None,
     ) -> None:
         """Update the `subject` payload field for Qdrant points matching `old_subject` and `user_id`."""
-        if not self.client.collection_exists(self.collection_name):
-            return
-        must_conditions = [
-            FieldCondition(
-                key="subject",
-                match=MatchValue(value=old_subject),
+        with self._qdrant_lock:
+            if not self.client.collection_exists(self.collection_name):
+                return
+            must_conditions = [
+                FieldCondition(
+                    key="subject",
+                    match=MatchValue(value=old_subject),
+                )
+            ]
+            if user_id:
+                must_conditions.append(
+                    FieldCondition(key="user_id", match=MatchValue(value=user_id))
+                )
+            self.client.set_payload(
+                collection_name=self.collection_name,
+                payload={"subject": new_subject},
+                points=FilterSelector(filter=Filter(must=must_conditions)),
+                wait=True,
             )
-        ]
-        if user_id:
-            must_conditions.append(
-                FieldCondition(key="user_id", match=MatchValue(value=user_id))
-            )
-        self.client.set_payload(
-            collection_name=self.collection_name,
-            payload={"subject": new_subject},
-            points=FilterSelector(filter=Filter(must=must_conditions)),
-            wait=True,
-        )
 
     def _ensure_payload_indexes(self) -> None:
         """Ensure keyword payload indexes exist in Qdrant Cloud for filtered queries/deletes."""
@@ -657,37 +661,89 @@ class HybridIndexer:
         if not vectors:
             return 0
 
-        self._ensure_collection(len(vectors[0]))
+        with self._qdrant_lock:
+            self._ensure_collection(len(vectors[0]))
 
-        points = [
-            PointStruct(
-                id=child.child_id,
-                vector=vector,
-                payload={
-                    "child_id": child.child_id,
-                    "parent_id": child.parent_id,
-                    "doc_id": child.doc_id,
-                    "user_id": user_id or child.user_id,
-                    "subject": child.subject,
-                    "file_name": child.file_name,
-                    "page_number": child.page_number,
-                    "page_numbers": child.page_numbers,
-                    "heading": child.heading,
-                    "content": child.content,
-                    "token_count": child.token_count,
-                },
-            )
-            for child, vector in zip(children, vectors)
-        ]
+            points = [
+                PointStruct(
+                    id=child.child_id,
+                    vector=vector,
+                    payload={
+                        "child_id": child.child_id,
+                        "parent_id": child.parent_id,
+                        "doc_id": child.doc_id,
+                        "user_id": user_id or child.user_id,
+                        "subject": child.subject,
+                        "file_name": child.file_name,
+                        "page_number": child.page_number,
+                        "page_numbers": child.page_numbers,
+                        "heading": child.heading,
+                        "content": child.content,
+                        "token_count": child.token_count,
+                    },
+                )
+                for child, vector in zip(children, vectors)
+            ]
 
-        batch_size = 128
-        for start in range(0, len(points), batch_size):
-            self.client.upsert(
-                collection_name=self.collection_name,
-                points=points[start : start + batch_size],
-                wait=True,
+            batch_size = 128
+            for start in range(0, len(points), batch_size):
+                self.client.upsert(
+                    collection_name=self.collection_name,
+                    points=points[start : start + batch_size],
+                    wait=True,
+                )
+            return len(points)
+
+    def search_bm25_only(
+        self,
+        query: str,
+        subject: Optional[str] = None,
+        doc_id: Optional[str] = None,
+        top_k: int = 5,
+        user_id: Optional[str] = None,
+    ) -> list[HybridSearchResult]:
+        """Instant <50ms SQLite BM25 fallback while vector indexing finishes or times out."""
+        clean_query = query.strip()
+        if not clean_query:
+            return []
+        candidate_limit = max(top_k * 4, 25)
+        bm25_hits, chunk_lookup = self._bm25_search(
+            query=clean_query,
+            subject=subject,
+            doc_id=doc_id,
+            limit=candidate_limit,
+            user_id=user_id,
+        )
+        if not bm25_hits:
+            return []
+        parent_ids = [chunk_lookup[cid].parent_id for cid, _ in bm25_hits[:top_k] if cid in chunk_lookup]
+        parent_map = self.sqlite_store.get_parent_chunks_by_ids(parent_ids, user_id=user_id)
+        results: list[HybridSearchResult] = []
+        for rank, (cid, b_score) in enumerate(bm25_hits[:top_k], start=1):
+            chunk = chunk_lookup.get(cid)
+            if chunk is None:
+                continue
+            parent_record = parent_map.get(chunk.parent_id)
+            results.append(
+                HybridSearchResult(
+                    child_id=cid,
+                    parent_id=chunk.parent_id,
+                    doc_id=chunk.doc_id,
+                    subject=chunk.subject,
+                    file_name=chunk.file_name,
+                    page_number=chunk.page_number,
+                    page_numbers=chunk.page_numbers,
+                    heading=chunk.heading,
+                    rrf_score=round(1.0 / (self.rrf_k + rank), 6),
+                    dense_score=None,
+                    bm25_score=round(b_score, 6),
+                    dense_rank=None,
+                    bm25_rank=rank,
+                    child_text=chunk.content,
+                    parent_text=parent_record.content if parent_record else chunk.content,
+                )
             )
-        return len(points)
+        return results
 
     def search(
         self,
@@ -703,13 +759,17 @@ class HybridIndexer:
             return []
 
         candidate_limit = max(top_k * 4, 25)
-        dense_hits = self._dense_search(
-            query=clean_query,
-            subject=subject,
-            doc_id=doc_id,
-            limit=candidate_limit,
-            user_id=user_id,
-        )
+        try:
+            dense_hits = self._dense_search(
+                query=clean_query,
+                subject=subject,
+                doc_id=doc_id,
+                limit=candidate_limit,
+                user_id=user_id,
+            )
+        except Exception as exc:
+            logger.warning("Dense search skipped (%s); using instant BM25.", exc)
+            dense_hits = []
         bm25_hits, chunk_lookup = self._bm25_search(
             query=clean_query,
             subject=subject,

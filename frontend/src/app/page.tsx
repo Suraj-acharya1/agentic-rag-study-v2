@@ -602,36 +602,28 @@ export default function HomePage() {
 
       void Promise.all(
         queuedJobs.map(async (initialJob) => {
-          try {
-            const finalJob = await watchUploadJob(
-              initialJob.job_id,
-              (updated) => {
-                setUploadJobs((prev) =>
-                  prev.map((item) =>
-                    item.job_id === updated.job_id ? updated : item
-                  )
-                );
-              }
+          let notifiedReady = false;
+          const promoteReadyDoc = async (u: NonNullable<UploadJobStatus["result"]>, isFinal: boolean) => {
+            await refreshBackendData();
+            const docItem: DocumentItem = {
+              doc_id: u.doc_id,
+              file_name: u.file_name,
+              subject: u.subject,
+              page_count: u.page_count,
+              scanned_pages: u.scanned_pages,
+              ocr_pages: u.ocr_pages,
+              warnings: u.warnings,
+              created_at: new Date().toISOString(),
+              ready_for_chat: u.ready_for_chat ?? true,
+              indexed_vectors: isFinal ? true : (u.indexed_vectors ?? false),
+            };
+            setAttachedDocs((prev) =>
+              prev.some((d) => d.doc_id === docItem.doc_id)
+                ? prev
+                : [...prev, docItem]
             );
-
-            if (finalJob.status === "completed" && finalJob.result) {
-              const u = finalJob.result;
-              await refreshBackendData();
-              const docItem: DocumentItem = {
-                doc_id: u.doc_id,
-                file_name: u.file_name,
-                subject: u.subject,
-                page_count: u.page_count,
-                scanned_pages: u.scanned_pages,
-                ocr_pages: u.ocr_pages,
-                warnings: u.warnings,
-                created_at: new Date().toISOString(),
-              };
-              setAttachedDocs((prev) =>
-                prev.some((d) => d.doc_id === docItem.doc_id)
-                  ? prev
-                  : [...prev, docItem]
-              );
+            if (!notifiedReady) {
+              notifiedReady = true;
               setActivePdfTarget({
                 doc_id: u.doc_id,
                 file_name: u.file_name,
@@ -642,9 +634,37 @@ export default function HomePage() {
                 setIsPdfPanelOpen(true);
               }
               showToast(
-                `Indexed ${u.file_name} (${u.page_count}p) → ${u.subject}`,
+                isFinal
+                  ? `Indexed ${u.file_name} (${u.page_count}p) → ${u.subject}`
+                  : `Ready to chat: ${u.file_name} (${u.page_count}p) — vector indexing in background`,
                 "success"
               );
+            }
+          };
+
+          try {
+            const finalJob = await watchUploadJob(
+              initialJob.job_id,
+              (updated) => {
+                setUploadJobs((prev) =>
+                  prev.map((item) =>
+                    item.job_id === updated.job_id ? updated : item
+                  )
+                );
+                if (
+                  updated.status === "ready_for_chat" &&
+                  updated.result &&
+                  !notifiedReady
+                ) {
+                  void promoteReadyDoc(updated.result, false);
+                }
+              }
+            );
+
+            if (finalJob.status === "completed" && finalJob.result) {
+              await promoteReadyDoc(finalJob.result, true);
+            } else if (finalJob.status === "completed") {
+              await refreshBackendData();
             } else if (finalJob.status === "failed") {
               showToast(
                 finalJob.error || `Failed to process ${finalJob.file_name}`,

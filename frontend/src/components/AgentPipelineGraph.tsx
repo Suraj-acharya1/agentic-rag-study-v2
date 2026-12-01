@@ -133,8 +133,8 @@ export function AgentPipelineGraph({
         <span>Tap a node to inspect</span>
       </div>
 
-      {/* Horizontal scrollable 6-node pipeline on small screens */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+      {/* Responsive wrapping 6-node pipeline so "Answer" is never clipped */}
+      <div className="flex flex-wrap items-center gap-1.5 pb-1">
         {STAGES.map((stage, idx) => {
           const isDone = completedSet.has(stage.id);
           const isActive = activeStageId === stage.id;
@@ -145,7 +145,7 @@ export function AgentPipelineGraph({
               <button
                 type="button"
                 onClick={() => setSelectedStage(stage.id)}
-                className={`group relative flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-left transition-all cursor-pointer ${
+                className={`group relative flex shrink-0 items-center gap-1 rounded-xl border px-2 py-1 text-left transition-all cursor-pointer ${
                   isActive
                     ? "border-[var(--accent-blue)] bg-[var(--accent-blue)]/18 text-[var(--text-primary)] shadow-[0_0_16px_rgba(59,130,246,0.38)]"
                     : isDone
@@ -167,7 +167,7 @@ export function AgentPipelineGraph({
 
               {idx < STAGES.length - 1 && (
                 <div
-                  className={`h-0.5 w-3.5 shrink-0 rounded-full transition-colors ${
+                  className={`h-0.5 w-2 shrink-0 rounded-full transition-colors ${
                     isDone ? "bg-[var(--accent-blue)]/70" : "bg-[var(--border-subtle)]"
                   }`}
                 />

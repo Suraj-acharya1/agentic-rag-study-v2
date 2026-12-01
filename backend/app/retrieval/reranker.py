@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import re
 from dataclasses import dataclass
-from typing import Optional, Protocol, Sequence
+from typing import Any, Optional, Protocol, Sequence
 
 from app.db.sqlite_store import SQLiteStore
 from app.ingestion.indexer import HybridSearchResult
@@ -142,7 +145,7 @@ class CrossEncoderReranker:
     def __init__(
         self,
         sqlite_store: SQLiteStore,
-        enable_reranker: bool = True,
+        enable_reranker: bool = False,
         model_name: str = "BAAI/bge-reranker-v2-m3",
         scorer: Optional[RerankerScorer] = None,
     ) -> None:
@@ -200,6 +203,105 @@ class CrossEncoderReranker:
         parent_map = self.sqlite_store.get_parent_chunks_by_ids(
             parent_ids, user_id=user_id
         )
+
+        passages: list[RerankedPassage] = []
+        for cand, score in selected:
+            parent = parent_map.get(cand.parent_id)
+            passages.append(
+                RerankedPassage(
+                    child_id=cand.child_id,
+                    parent_id=cand.parent_id,
+                    doc_id=parent.doc_id if parent else cand.doc_id,
+                    subject=parent.subject if parent else cand.subject,
+                    file_name=parent.file_name if parent else cand.file_name,
+                    page_number=parent.page_number if parent else cand.page_number,
+                    page_numbers=parent.page_numbers if parent else cand.page_numbers,
+                    section_heading=parent.heading if parent else cand.heading,
+                    rerank_score=round(score, 6),
+                    rrf_score=cand.rrf_score,
+                    child_text=cand.child_text,
+                    parent_text=parent.content if parent else cand.parent_text,
+                )
+            )
+        return passages
+
+    async def rerank_with_llm(
+        self,
+        *,
+        query: str,
+        candidates: Sequence[HybridSearchResult],
+        llm_router: Any,
+        top_k: int = 8,
+        max_candidates: int = 12,
+        user_id: Optional[str] = None,
+        timeout_s: float = 2.5,
+    ) -> list[RerankedPassage]:
+        """
+        Lightweight ~0.4s listwise LLM rerank via Groq fast model when local CPU ONNX
+        cross-encoder is disabled. Falls back transparently to RRF order on any timeout/error.
+        """
+        if not candidates:
+            return []
+
+        limited = list(candidates[:max_candidates])
+        ordered = list(limited)
+
+        if len(limited) > 1:
+            preview_lines = [
+                f"[{idx}] ({c.file_name} p.{c.page_number}): {c.child_text[:240].replace(chr(10), ' ')}"
+                for idx, c in enumerate(limited)
+            ]
+            prompt = (
+                "Rank these candidate snippets from most relevant to least relevant for answering the question.\n"
+                f"Question: {query}\n\n"
+                + "\n".join(preview_lines)
+                + '\n\nRespond strictly with a JSON array of 0-based indices, e.g. [2, 0, 1].'
+            )
+            try:
+                res = await asyncio.wait_for(
+                    llm_router.acomplete(
+                        messages=[
+                            {"role": "system", "content": "You rank candidate passages by relevance."},
+                            {"role": "user", "content": prompt},
+                        ],
+                        tier="fast",
+                        mode="cloud",
+                        temperature=0.0,
+                        max_tokens=100,
+                        preferred_provider="groq",
+                    ),
+                    timeout=timeout_s,
+                )
+                match = re.search(r"\[[^\]]*\]", res.content)
+                if match:
+                    idxs = json.loads(match.group(0))
+                    if isinstance(idxs, list):
+                        chosen: list[HybridSearchResult] = []
+                        seen: set[int] = set()
+                        for raw_i in idxs:
+                            if isinstance(raw_i, int) and 0 <= raw_i < len(limited) and raw_i not in seen:
+                                seen.add(raw_i)
+                                chosen.append(limited[raw_i])
+                        for i, cand in enumerate(limited):
+                            if i not in seen:
+                                chosen.append(cand)
+                        ordered = chosen
+            except Exception as exc:
+                logger.debug("Fast LLM listwise rerank fell back to RRF (%s)", exc)
+
+        selected: list[tuple[HybridSearchResult, float]] = []
+        seen_parents: set[str] = set()
+        for rank_idx, candidate in enumerate(ordered):
+            if candidate.parent_id in seen_parents:
+                continue
+            seen_parents.add(candidate.parent_id)
+            score = max(candidate.rrf_score, 1.0 / (rank_idx + 1))
+            selected.append((candidate, float(score)))
+            if len(selected) >= top_k:
+                break
+
+        parent_ids = [cand.parent_id for cand, _ in selected]
+        parent_map = self.sqlite_store.get_parent_chunks_by_ids(parent_ids, user_id=user_id)
 
         passages: list[RerankedPassage] = []
         for cand, score in selected:

@@ -105,6 +105,8 @@ class UploadResponse(BaseModel):
     scanned_pages: List[int]
     ocr_pages: List[int]
     warnings: List[str]
+    ready_for_chat: bool = True
+    indexed_vectors: bool = True
 
 
 class DocumentItem(BaseModel):
@@ -116,6 +118,8 @@ class DocumentItem(BaseModel):
     ocr_pages: List[int]
     warnings: List[str]
     created_at: str
+    ready_for_chat: bool = True
+    indexed_vectors: bool = True
 
 
 class SearchTestRequest(BaseModel):
@@ -232,9 +236,19 @@ class UploadJobResponse(BaseModel):
     doc_id: str
     file_name: str
     subject: str
-    status: Literal["queued", "parsing", "chunking", "indexing", "completed", "failed"]
+    status: Literal[
+        "queued",
+        "parsing",
+        "chunking",
+        "ready_for_chat",
+        "indexing",
+        "completed",
+        "failed",
+    ]
     stage: str
     progress: int
+    ready_for_chat: bool = False
+    indexed_vectors: bool = False
     result: Optional[UploadResponse] = None
     error: Optional[str] = None
 
@@ -465,6 +479,8 @@ def create_app(
             max_retries=cfg.max_crag_retries,
             fast_full_doc_max_pages=cfg.fast_full_doc_max_pages,
             fast_full_doc_max_chars=cfg.fast_full_doc_max_chars,
+            retrieval_timeout_s=cfg.retrieval_timeout_s,
+            enable_llm_rerank=cfg.enable_llm_rerank,
         )
 
         app.state.settings = cfg
@@ -698,7 +714,7 @@ def create_app(
             created_at=user.created_at,
         )
 
-    def _ingest_sync(
+    def _ingest_stage1_sqlite(
         *,
         doc_id: str,
         user_id: str,
@@ -706,21 +722,21 @@ def create_app(
         original_name: str,
         clean_subject: str,
         on_stage: Optional[Any] = None,
-    ) -> UploadResponse:
+    ) -> tuple[Any, UploadResponse]:
+        """Stage 1 (<1s): Parse text page-by-page and persist to SQLite with ready_for_chat=True."""
         store: SQLiteStore = app.state.store
         pdf_parser: PDFParser = app.state.parser
         chunker: PagePinnedChunker = app.state.chunker
-        indexer: HybridIndexer = app.state.indexer
 
         if on_stage:
-            on_stage("parsing", "Extracting pages & text…", 20)
+            on_stage("parsing", "Extracting pages & text…", 20, False, False)
         parsed = pdf_parser.parse(
             pdf_path=file_path,
             subject=clean_subject,
             file_name=original_name,
         )
         if on_stage:
-            on_stage("chunking", f"Chunking {parsed.page_count} page(s)…", 50)
+            on_stage("chunking", f"Saving {parsed.page_count} page(s) to SQLite…", 40, False, False)
         chunked = chunker.chunk_pages(
             doc_id=doc_id, pages=parsed.pages, user_id=user_id
         )
@@ -735,13 +751,11 @@ def create_app(
             ocr_pages=parsed.ocr_pages,
             warnings=parsed.warnings,
             user_id=user_id,
+            ready_for_chat=True,
+            indexed_vectors=False,
         )
         store.save_parent_chunks(chunked.parents, user_id=user_id)
         store.save_child_chunks(chunked.children, user_id=user_id)
-
-        if on_stage:
-            on_stage("indexing", f"Indexing {len(chunked.children)} chunks…", 75)
-        indexer.index_children(chunked.children, user_id=user_id)
         store.log_study_activity(
             user_id=user_id,
             activity_type="upload",
@@ -749,7 +763,7 @@ def create_app(
             topic=original_name,
         )
 
-        return UploadResponse(
+        stage1_resp = UploadResponse(
             doc_id=doc_id,
             file_name=original_name,
             subject=clean_subject,
@@ -759,7 +773,49 @@ def create_app(
             scanned_pages=parsed.scanned_pages,
             ocr_pages=parsed.ocr_pages,
             warnings=parsed.warnings,
+            ready_for_chat=True,
+            indexed_vectors=False,
         )
+        return chunked.children, stage1_resp
+
+    def _ingest_stage2_vectors(
+        *,
+        doc_id: str,
+        user_id: str,
+        children: Any,
+    ) -> None:
+        """Stage 2 (background): Embed child chunks and upsert vectors into Qdrant."""
+        store: SQLiteStore = app.state.store
+        indexer: HybridIndexer = app.state.indexer
+        indexer.index_children(children, user_id=user_id)
+        store.mark_document_indexed(
+            doc_id,
+            user_id=user_id,
+            ready_for_chat=True,
+            indexed_vectors=True,
+        )
+
+    def _ingest_sync(
+        *,
+        doc_id: str,
+        user_id: str,
+        file_path: Path,
+        original_name: str,
+        clean_subject: str,
+        on_stage: Optional[Any] = None,
+    ) -> UploadResponse:
+        children, stage1_resp = _ingest_stage1_sqlite(
+            doc_id=doc_id,
+            user_id=user_id,
+            file_path=file_path,
+            original_name=original_name,
+            clean_subject=clean_subject,
+            on_stage=on_stage,
+        )
+        if on_stage:
+            on_stage("indexing", f"Indexing {len(children)} chunks…", 75, True, False)
+        _ingest_stage2_vectors(doc_id=doc_id, user_id=user_id, children=children)
+        return UploadResponse(**{**stage1_resp.model_dump(), "indexed_vectors": True})
 
     async def _run_background_upload(
         *,
@@ -773,17 +829,29 @@ def create_app(
         loop = asyncio.get_running_loop()
         store: SQLiteStore = app.state.store
 
-        def _on_stage(status: str, stage: str, progress: int) -> None:
+        def _on_stage(
+            status: str,
+            stage: str,
+            progress: int,
+            ready_for_chat: bool = False,
+            indexed_vectors: bool = False,
+        ) -> None:
             loop.call_soon_threadsafe(
                 _publish_job_update,
                 job_id,
-                {"status": status, "stage": stage, "progress": progress},
+                {
+                    "status": status,
+                    "stage": stage,
+                    "progress": progress,
+                    "ready_for_chat": ready_for_chat,
+                    "indexed_vectors": indexed_vectors,
+                },
             )
 
-        async with app.state.upload_semaphore:
-            try:
-                result = await asyncio.to_thread(
-                    _ingest_sync,
+        try:
+            async with app.state.upload_semaphore:
+                children, stage1_resp = await asyncio.to_thread(
+                    _ingest_stage1_sqlite,
                     doc_id=doc_id,
                     user_id=user_id,
                     file_path=file_path,
@@ -791,42 +859,88 @@ def create_app(
                     clean_subject=clean_subject,
                     on_stage=_on_stage,
                 )
+
+            # Document is IMMEDIATELY queryable via /chat & visible in /documents right after Stage 1!
+            _publish_job_update(
+                job_id,
+                {
+                    "status": "ready_for_chat",
+                    "stage": "Ready for chat! Indexing vectors in background…",
+                    "progress": 60,
+                    "ready_for_chat": True,
+                    "indexed_vectors": False,
+                    "result": stage1_resp.model_dump(),
+                    "error": None,
+                },
+            )
+
+            # Stage 2 runs non-blocking without holding upload_semaphore
+            await asyncio.to_thread(
+                _ingest_stage2_vectors,
+                doc_id=doc_id,
+                user_id=user_id,
+                children=children,
+            )
+            final_resp = stage1_resp.model_dump()
+            final_resp["indexed_vectors"] = True
+            _publish_job_update(
+                job_id,
+                {
+                    "status": "completed",
+                    "stage": "Indexed cleanly",
+                    "progress": 100,
+                    "ready_for_chat": True,
+                    "indexed_vectors": True,
+                    "result": final_resp,
+                    "error": None,
+                },
+            )
+        except (PDFPageLimitError, UnsupportedFileTypeError, FileSizeLimitError) as exc:
+            store.delete_document(doc_id, user_id=user_id)
+            if file_path.exists():
+                file_path.unlink(missing_ok=True)
+            _publish_job_update(
+                job_id,
+                {
+                    "status": "failed",
+                    "stage": "Validation error",
+                    "progress": 100,
+                    "ready_for_chat": False,
+                    "indexed_vectors": False,
+                    "error": sanitize_error_message(exc, secrets=_secrets_tuple()),
+                },
+            )
+        except Exception as exc:
+            # If Stage 1 already succeeded and only Stage 2 failed, keep doc usable via SQLite + BM25!
+            existing_doc = store.get_document(doc_id, user_id=user_id)
+            safe_err = sanitize_error_message(
+                f"Ingestion failed: {exc}", secrets=_secrets_tuple()
+            )
+            if existing_doc is not None and existing_doc.ready_for_chat:
+                logger.warning("Stage 2 vector indexing degraded for %s: %s", doc_id, safe_err)
                 _publish_job_update(
                     job_id,
                     {
                         "status": "completed",
-                        "stage": "Indexed cleanly",
+                        "stage": "Ready for chat (BM25/Full-Doc active; vector index skipped)",
                         "progress": 100,
-                        "result": result.model_dump(),
-                        "error": None,
+                        "ready_for_chat": True,
+                        "indexed_vectors": False,
+                        "error": safe_err,
                     },
                 )
-            except (PDFPageLimitError, UnsupportedFileTypeError, FileSizeLimitError) as exc:
+            else:
                 store.delete_document(doc_id, user_id=user_id)
                 if file_path.exists():
                     file_path.unlink(missing_ok=True)
-                _publish_job_update(
-                    job_id,
-                    {
-                        "status": "failed",
-                        "stage": "Validation error",
-                        "progress": 100,
-                        "error": sanitize_error_message(exc, secrets=_secrets_tuple()),
-                    },
-                )
-            except Exception as exc:
-                store.delete_document(doc_id, user_id=user_id)
-                if file_path.exists():
-                    file_path.unlink(missing_ok=True)
-                safe_err = sanitize_error_message(
-                    f"Ingestion failed: {exc}", secrets=_secrets_tuple()
-                )
                 _publish_job_update(
                     job_id,
                     {
                         "status": "failed",
                         "stage": "Failed",
                         "progress": 100,
+                        "ready_for_chat": False,
+                        "indexed_vectors": False,
                         "error": safe_err,
                     },
                 )
@@ -836,6 +950,7 @@ def create_app(
         file: UploadFile = File(...),
         subject: str = Form(...),
         background: bool = Form(default=False),
+        two_stage: bool = Form(default=False),
         async_query: Optional[bool] = Query(default=None, alias="async"),
         user: AuthUser = Depends(get_current_user),
     ):
@@ -884,6 +999,8 @@ def create_app(
                 "status": "queued",
                 "stage": "Queued for processing…",
                 "progress": 5,
+                "ready_for_chat": False,
+                "indexed_vectors": False,
                 "result": None,
                 "error": None,
             }
@@ -907,6 +1024,36 @@ def create_app(
 
         store: SQLiteStore = app.state.store
         try:
+            if two_stage:
+                children, stage1_resp = await asyncio.to_thread(
+                    _ingest_stage1_sqlite,
+                    doc_id=doc_id,
+                    user_id=user.user_id,
+                    file_path=stored_path,
+                    original_name=original_name,
+                    clean_subject=clean_subject,
+                )
+
+                async def _detached_stage2() -> None:
+                    try:
+                        await asyncio.to_thread(
+                            _ingest_stage2_vectors,
+                            doc_id=doc_id,
+                            user_id=user.user_id,
+                            children=children,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Background Stage 2 vector indexing degraded for %s: %s",
+                            doc_id,
+                            sanitize_error_message(exc, secrets=_secrets_tuple()),
+                        )
+
+                vtask = asyncio.create_task(_detached_stage2())
+                app.state.upload_tasks.add(vtask)
+                vtask.add_done_callback(app.state.upload_tasks.discard)
+                return stage1_resp
+
             result = await asyncio.to_thread(
                 _ingest_sync,
                 doc_id=doc_id,
@@ -1081,6 +1228,8 @@ def create_app(
                 ocr_pages=d.ocr_pages,
                 warnings=d.warnings,
                 created_at=d.created_at,
+                ready_for_chat=d.ready_for_chat,
+                indexed_vectors=d.indexed_vectors,
             )
             for d in docs
         ]
