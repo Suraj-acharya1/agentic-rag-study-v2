@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Literal, Optional, get_args, get_origin
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 
@@ -51,6 +51,7 @@ from app.agent.llm_router import (
     LLMRouter,
     ProviderPreference,
     _is_configured_key,
+    sanitize_error_message,
 )
 from app.config import Settings
 from app.db.sqlite_store import SQLiteStore
@@ -61,7 +62,14 @@ from app.ingestion.indexer import (
     HybridIndexer,
     create_embedding_provider,
 )
-from app.ingestion.parser import PDFPageLimitError, PDFParser
+from app.ingestion.parser import (
+    MIME_BY_EXTENSION,
+    SUPPORTED_EXTENSIONS,
+    FileSizeLimitError,
+    PDFPageLimitError,
+    PDFParser,
+    UnsupportedFileTypeError,
+)
 from app.retrieval.reranker import CrossEncoderReranker, RerankerScorer
 
 
@@ -119,15 +127,67 @@ class SearchTestResponse(BaseModel):
     results: List[SearchResultItem]
 
 
+class HistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
+    history: List[HistoryMessage] = Field(default_factory=list)
     subject: Optional[str] = None
     doc_id: Optional[str] = None
     attached_doc_ids: List[str] = Field(default_factory=list)
     mode: Optional[LLMMode] = None
     provider: Optional[ProviderPreference] = None
-    study_mode: Literal["study", "exam"] = "study"
+    study_mode: Literal["study", "exam", "eli5"] = "study"
     strict_grounding: bool = True
+
+
+class UploadJobResponse(BaseModel):
+    job_id: str
+    doc_id: str
+    file_name: str
+    subject: str
+    status: Literal["queued", "parsing", "chunking", "indexing", "completed", "failed"]
+    stage: str
+    progress: int
+    result: Optional[UploadResponse] = None
+    error: Optional[str] = None
+
+
+class SubjectCountItem(BaseModel):
+    subject: str
+    document_count: int
+    total_pages: int
+
+
+class DocumentPageItem(BaseModel):
+    page_number: int
+    heading: str
+    content: str
+
+
+class DocumentPagesResponse(BaseModel):
+    doc_id: str
+    file_name: str
+    subject: str
+    page_count: int
+    pages: List[DocumentPageItem]
+
+
+class ShareCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    subject: Optional[str] = None
+    messages: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ShareResponse(BaseModel):
+    share_id: str
+    title: str
+    subject: Optional[str] = None
+    messages: List[Dict[str, Any]]
+    created_at: str
 
 
 class DeleteDocumentResponse(BaseModel):
@@ -214,6 +274,7 @@ def create_app(
         pdf_parser = parser or PDFParser(
             max_pages=cfg.max_pdf_pages,
             fast_extract_threshold=cfg.fast_pdf_extract_threshold,
+            gemini_api_key=cfg.gemini_api_key,
         )
         chunker = PagePinnedChunker(
             parent_chunk_tokens=cfg.parent_chunk_tokens,
@@ -225,6 +286,8 @@ def create_app(
             ollama_host=cfg.ollama_host,
             embedding_provider=cfg.embedding_provider,
             gemini_api_key=cfg.gemini_api_key,
+            max_retries=cfg.gemini_embed_max_retries,
+            batch_delay_seconds=cfg.gemini_embed_batch_delay_s,
         )
         indexer = HybridIndexer(
             qdrant_path=(
@@ -288,6 +351,10 @@ def create_app(
         app.state.reranker = reranker
         app.state.llm_router = router
         app.state.agent_graph = agent_graph
+        app.state.upload_jobs: Dict[str, Dict[str, Any]] = {}
+        app.state.upload_subscribers: Dict[str, List[asyncio.Queue[Optional[Dict[str, Any]]]]] = {}
+        app.state.upload_semaphore = asyncio.Semaphore(2)
+        app.state.upload_tasks: set[asyncio.Task[Any]] = set()
 
         warmup_task: Optional[asyncio.Task[Any]] = None
         should_warmup_embedder = (
@@ -314,6 +381,9 @@ def create_app(
         try:
             yield
         finally:
+            for bg_task in list(app.state.upload_tasks):
+                if not bg_task.done():
+                    bg_task.cancel()
             if warmup_task is not None and not warmup_task.done():
                 warmup_task.cancel()
                 try:
@@ -337,62 +407,62 @@ def create_app(
         allow_headers=["*"],
     )
 
-    @app.post("/upload", response_model=UploadResponse)
-    async def upload_pdf(
-        file: UploadFile = File(...),
-        subject: str = Form(...),
+    def _secrets_tuple() -> tuple[Optional[str], ...]:
+        cfg_state: Settings = app.state.settings
+        return (cfg_state.gemini_api_key, cfg_state.groq_api_key, cfg_state.qdrant_api_key)
+
+    def _publish_job_update(job_id: str, patch: Dict[str, Any]) -> None:
+        job = app.state.upload_jobs.get(job_id)
+        if not job:
+            return
+        job.update(patch)
+        snapshot = dict(job)
+        queues = app.state.upload_subscribers.get(job_id) or []
+        for q in queues:
+            q.put_nowait(snapshot)
+            if snapshot.get("status") in ("completed", "failed"):
+                q.put_nowait(None)
+
+    def _ingest_sync(
+        *,
+        doc_id: str,
+        file_path: Path,
+        original_name: str,
+        clean_subject: str,
+        on_stage: Optional[Any] = None,
     ) -> UploadResponse:
-        clean_subject = subject.strip()
-        if not clean_subject:
-            raise HTTPException(status_code=400, detail="Subject must not be empty.")
-
-        original_name = Path(file.filename or "document.pdf").name
-        if not original_name.lower().endswith(".pdf"):
-            raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-
-        raw_bytes = await file.read()
-        if not raw_bytes or not raw_bytes.lstrip().startswith(b"%PDF-"):
-            raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-
-        doc_id = str(uuid.uuid4())
-        pdf_path = app.state.settings.resolved_pdf_storage_dir / f"{doc_id}.pdf"
-        pdf_path.write_bytes(raw_bytes)
-
         store: SQLiteStore = app.state.store
         pdf_parser: PDFParser = app.state.parser
         chunker: PagePinnedChunker = app.state.chunker
         indexer: HybridIndexer = app.state.indexer
 
-        try:
-            parsed = pdf_parser.parse(
-                pdf_path=pdf_path,
-                subject=clean_subject,
-                file_name=original_name,
-            )
-            chunked = chunker.chunk_pages(doc_id=doc_id, pages=parsed.pages)
+        if on_stage:
+            on_stage("parsing", "Extracting pages & text…", 20)
+        parsed = pdf_parser.parse(
+            pdf_path=file_path,
+            subject=clean_subject,
+            file_name=original_name,
+        )
+        if on_stage:
+            on_stage("chunking", f"Chunking {parsed.page_count} page(s)…", 50)
+        chunked = chunker.chunk_pages(doc_id=doc_id, pages=parsed.pages)
 
-            store.save_document(
-                doc_id=doc_id,
-                file_name=original_name,
-                subject=clean_subject,
-                file_path=str(pdf_path),
-                page_count=parsed.page_count,
-                scanned_pages=parsed.scanned_pages,
-                ocr_pages=parsed.ocr_pages,
-                warnings=parsed.warnings,
-            )
-            store.save_parent_chunks(chunked.parents)
-            store.save_child_chunks(chunked.children)
-            indexer.index_children(chunked.children)
-        except PDFPageLimitError as exc:
-            if pdf_path.exists():
-                pdf_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            store.delete_document(doc_id)
-            if pdf_path.exists():
-                pdf_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=500, detail=f"Ingestion failed: {exc}") from exc
+        store.save_document(
+            doc_id=doc_id,
+            file_name=original_name,
+            subject=clean_subject,
+            file_path=str(file_path),
+            page_count=parsed.page_count,
+            scanned_pages=parsed.scanned_pages,
+            ocr_pages=parsed.ocr_pages,
+            warnings=parsed.warnings,
+        )
+        store.save_parent_chunks(chunked.parents)
+        store.save_child_chunks(chunked.children)
+
+        if on_stage:
+            on_stage("indexing", f"Indexing {len(chunked.children)} chunks…", 75)
+        indexer.index_children(chunked.children)
 
         return UploadResponse(
             doc_id=doc_id,
@@ -405,6 +475,237 @@ def create_app(
             ocr_pages=parsed.ocr_pages,
             warnings=parsed.warnings,
         )
+
+    async def _run_background_upload(
+        *,
+        job_id: str,
+        doc_id: str,
+        file_path: Path,
+        original_name: str,
+        clean_subject: str,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        store: SQLiteStore = app.state.store
+
+        def _on_stage(status: str, stage: str, progress: int) -> None:
+            loop.call_soon_threadsafe(
+                _publish_job_update,
+                job_id,
+                {"status": status, "stage": stage, "progress": progress},
+            )
+
+        async with app.state.upload_semaphore:
+            try:
+                result = await asyncio.to_thread(
+                    _ingest_sync,
+                    doc_id=doc_id,
+                    file_path=file_path,
+                    original_name=original_name,
+                    clean_subject=clean_subject,
+                    on_stage=_on_stage,
+                )
+                _publish_job_update(
+                    job_id,
+                    {
+                        "status": "completed",
+                        "stage": "Indexed cleanly",
+                        "progress": 100,
+                        "result": result.model_dump(),
+                        "error": None,
+                    },
+                )
+            except (PDFPageLimitError, UnsupportedFileTypeError, FileSizeLimitError) as exc:
+                store.delete_document(doc_id)
+                if file_path.exists():
+                    file_path.unlink(missing_ok=True)
+                _publish_job_update(
+                    job_id,
+                    {
+                        "status": "failed",
+                        "stage": "Validation error",
+                        "progress": 100,
+                        "error": sanitize_error_message(exc, secrets=_secrets_tuple()),
+                    },
+                )
+            except Exception as exc:
+                store.delete_document(doc_id)
+                if file_path.exists():
+                    file_path.unlink(missing_ok=True)
+                safe_err = sanitize_error_message(
+                    f"Ingestion failed: {exc}", secrets=_secrets_tuple()
+                )
+                _publish_job_update(
+                    job_id,
+                    {
+                        "status": "failed",
+                        "stage": "Failed",
+                        "progress": 100,
+                        "error": safe_err,
+                    },
+                )
+
+    @app.post("/upload")
+    async def upload_pdf(
+        file: UploadFile = File(...),
+        subject: str = Form(...),
+        background: bool = Form(default=False),
+        async_query: Optional[bool] = Query(default=None, alias="async"),
+    ):
+        clean_subject = subject.strip()
+        if not clean_subject:
+            raise HTTPException(status_code=400, detail="Subject must not be empty.")
+
+        original_name = Path(file.filename or "document.pdf").name
+        ext = Path(original_name).suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unsupported file type '{ext or 'unknown'}'. "
+                    "Supported formats: PDF, PPTX, DOCX, TXT, MD, PNG, JPG, JPEG, WEBP."
+                ),
+            )
+
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        max_bytes = max(1, int(app.state.settings.max_upload_mb)) * 1024 * 1024
+        if len(raw_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds maximum upload size of {app.state.settings.max_upload_mb} MB.",
+            )
+
+        if ext == ".pdf" and not raw_bytes.lstrip().startswith(b"%PDF-"):
+            raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+
+        doc_id = str(uuid.uuid4())
+        stored_path = app.state.settings.resolved_pdf_storage_dir / f"{doc_id}{ext}"
+        stored_path.write_bytes(raw_bytes)
+
+        use_background = background or bool(async_query)
+        if use_background:
+            job_id = str(uuid.uuid4())
+            job_payload: Dict[str, Any] = {
+                "job_id": job_id,
+                "doc_id": doc_id,
+                "file_name": original_name,
+                "subject": clean_subject,
+                "status": "queued",
+                "stage": "Queued for processing…",
+                "progress": 5,
+                "result": None,
+                "error": None,
+            }
+            app.state.upload_jobs[job_id] = job_payload
+            task = asyncio.create_task(
+                _run_background_upload(
+                    job_id=job_id,
+                    doc_id=doc_id,
+                    file_path=stored_path,
+                    original_name=original_name,
+                    clean_subject=clean_subject,
+                )
+            )
+            app.state.upload_tasks.add(task)
+            task.add_done_callback(app.state.upload_tasks.discard)
+            return JSONResponse(status_code=202, content=job_payload)
+
+        store: SQLiteStore = app.state.store
+        try:
+            result = await asyncio.to_thread(
+                _ingest_sync,
+                doc_id=doc_id,
+                file_path=stored_path,
+                original_name=original_name,
+                clean_subject=clean_subject,
+            )
+            return result
+        except (PDFPageLimitError, UnsupportedFileTypeError, FileSizeLimitError) as exc:
+            if stored_path.exists():
+                stored_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail=sanitize_error_message(exc, secrets=_secrets_tuple()),
+            ) from exc
+        except Exception as exc:
+            store.delete_document(doc_id)
+            if stored_path.exists():
+                stored_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=500,
+                detail=sanitize_error_message(
+                    f"Ingestion failed: {exc}", secrets=_secrets_tuple()
+                ),
+            ) from exc
+
+    @app.get("/upload/status/{job_id}", response_model=UploadJobResponse)
+    async def get_upload_status(job_id: str) -> UploadJobResponse:
+        job = app.state.upload_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Upload job not found.")
+        return UploadJobResponse(**job)
+
+    @app.get("/upload/jobs", response_model=List[UploadJobResponse])
+    async def list_upload_jobs() -> List[UploadJobResponse]:
+        return [UploadJobResponse(**job) for job in app.state.upload_jobs.values()]
+
+    @app.get("/upload/events/{job_id}")
+    async def stream_upload_events(job_id: str) -> StreamingResponse:
+        job = app.state.upload_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Upload job not found.")
+
+        queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+        app.state.upload_subscribers.setdefault(job_id, []).append(queue)
+        snapshot = dict(job)
+
+        async def event_gen():
+            try:
+                event_name = (
+                    "completed"
+                    if snapshot["status"] == "completed"
+                    else "error"
+                    if snapshot["status"] == "failed"
+                    else "progress"
+                )
+                yield f"event: {event_name}\ndata: {json.dumps(snapshot)}\n\n"
+                if snapshot["status"] in ("completed", "failed"):
+                    return
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    ev = (
+                        "completed"
+                        if item["status"] == "completed"
+                        else "error"
+                        if item["status"] == "failed"
+                        else "progress"
+                    )
+                    yield f"event: {ev}\ndata: {json.dumps(item)}\n\n"
+                    if item["status"] in ("completed", "failed"):
+                        break
+            finally:
+                subs = app.state.upload_subscribers.get(job_id)
+                if subs and queue in subs:
+                    subs.remove(queue)
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/subjects", response_model=List[SubjectCountItem])
+    async def list_subjects() -> List[SubjectCountItem]:
+        store: SQLiteStore = app.state.store
+        return [SubjectCountItem(**row) for row in store.get_subject_counts()]
 
     @app.get("/documents", response_model=List[DocumentItem])
     async def list_documents(
@@ -467,19 +768,54 @@ def create_app(
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
 
-        pdf_path = Path(doc.file_path)
-        if not pdf_path.exists():
-            raise HTTPException(status_code=404, detail="Stored PDF file not found.")
+        file_path = Path(doc.file_path)
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="Stored document file not found.")
+
+        ext = Path(doc.file_name).suffix.lower() or file_path.suffix.lower()
+        media_type = MIME_BY_EXTENSION.get(ext, "application/octet-stream")
 
         return FileResponse(
-            path=str(pdf_path),
-            media_type="application/pdf",
+            path=str(file_path),
+            media_type=media_type,
             filename=doc.file_name,
             content_disposition_type="inline",
             headers={
                 "X-Frame-Options": "ALLOWALL",
                 "Content-Security-Policy": "frame-ancestors 'self' http://localhost:3000 http://127.0.0.1:3000 *",
             },
+        )
+
+    @app.get("/documents/{doc_id}/pages", response_model=DocumentPagesResponse)
+    async def get_document_pages(doc_id: str) -> DocumentPagesResponse:
+        store: SQLiteStore = app.state.store
+        doc = store.get_document(doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+        parents = store.list_parent_chunks(doc_id=doc_id)
+        by_page: Dict[int, Dict[str, Any]] = {}
+        for p in parents:
+            entry = by_page.setdefault(
+                p.page_number,
+                {"page_number": p.page_number, "heading": p.heading, "parts": []},
+            )
+            entry["parts"].append(p.content)
+
+        pages = [
+            DocumentPageItem(
+                page_number=page_num,
+                heading=data["heading"],
+                content="\n\n".join(data["parts"]),
+            )
+            for page_num, data in sorted(by_page.items())
+        ]
+        return DocumentPagesResponse(
+            doc_id=doc.doc_id,
+            file_name=doc.file_name,
+            subject=doc.subject,
+            page_count=doc.page_count,
+            pages=pages,
         )
 
     @app.delete("/documents/{doc_id}", response_model=DeleteDocumentResponse)
@@ -542,6 +878,7 @@ def create_app(
         async def event_generator():
             async for event_type, data in agent_graph.stream_chat(
                 query=payload.message,
+                history=[{"role": m.role, "content": m.content} for m in payload.history],
                 subject=payload.subject,
                 doc_id=payload.doc_id,
                 attached_doc_ids=payload.attached_doc_ids,
@@ -561,6 +898,26 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.post("/shares", response_model=ShareResponse)
+    async def create_share(payload: ShareCreateRequest) -> ShareResponse:
+        store: SQLiteStore = app.state.store
+        share_id = uuid.uuid4().hex[:12]
+        saved = store.save_share(
+            share_id=share_id,
+            title=payload.title.strip(),
+            subject=payload.subject,
+            messages=payload.messages,
+        )
+        return ShareResponse(**saved)
+
+    @app.get("/shares/{share_id}", response_model=ShareResponse)
+    async def get_share(share_id: str) -> ShareResponse:
+        store: SQLiteStore = app.state.store
+        saved = store.get_share(share_id)
+        if saved is None:
+            raise HTTPException(status_code=404, detail="Shared conversation not found.")
+        return ShareResponse(**saved)
 
     @app.post("/flashcards", response_model=FlashcardsResponse)
     async def create_flashcards(payload: FlashcardsRequest) -> FlashcardsResponse:

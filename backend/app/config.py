@@ -39,7 +39,10 @@ class Settings(BaseSettings):
     child_chunk_overlap: int = 50
     rrf_k: int = 60
     max_pdf_pages: int = 250
+    max_upload_mb: int = 100
     fast_pdf_extract_threshold: int = 60
+    gemini_embed_max_retries: int = 5
+    gemini_embed_batch_delay_s: float = 0.35
 
     llm_mode: str = "auto"  # auto | cloud | offline
     fast_groq_models: str = "openai/gpt-oss-20b"

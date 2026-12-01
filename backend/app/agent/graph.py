@@ -8,7 +8,13 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Optional, T
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
-from app.agent.llm_router import LLMMode, LLMRouter, ProviderPreference, _is_fallback_error
+from app.agent.llm_router import (
+    LLMMode,
+    LLMRouter,
+    ProviderPreference,
+    _is_fallback_error,
+    sanitize_error_message,
+)
 from app.db.sqlite_store import SQLiteStore
 from app.ingestion.indexer import HybridIndexer, HybridSearchResult
 from app.retrieval.reranker import CrossEncoderReranker, RerankedPassage
@@ -28,17 +34,34 @@ _TWO_HOP_QUERY_RE = re.compile(
     r"\b(related\s+topics?|across\s+pdfs?|other\s+pdfs?|connected\s+topics?)\b)",
     re.IGNORECASE,
 )
+_EXTERNAL_RESOURCE_RE = re.compile(
+    r"\b(external\s+resources?|outside\s+(the\s+)?(pdfs?|docs?|documents?|notes?)|"
+    r"beyond\s+(the\s+)?(pdfs?|docs?|documents?|notes?)|general\s+knowledge|"
+    r"supplemental|include\s+external|use\s+external|also\s+from\s+(the\s+)?web)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_REF_RE = re.compile(
+    r"\b(those|them|these|that|this|it|they|their|above|previous|prior|earlier|"
+    r"framed|generated|listed|mentioned|point\s*\d+|question\s*\d+|q\d+|"
+    r"answer\s+(all|those|them|these|now|each)|now\s+answer|from\s+(the\s+)?(pdf|pdfs|notes|docs)|"
+    r"explain\s+more|elaborate|simplify|give\s+examples?)\b",
+    re.IGNORECASE,
+)
 
 
 class AgentState(TypedDict):
     query: str
+    original_query: str
+    history: list[dict[str, str]]
+    contextualized: bool
+    allow_external: bool
     requested_subject: Optional[str]
     target_subject: Optional[str]
     doc_id: Optional[str]
     attached_doc_ids: list[str]
     mode: Optional[LLMMode]
     provider: Optional[ProviderPreference]
-    study_mode: Literal["study", "exam"]
+    study_mode: Literal["study", "exam", "eli5"]
     strict_grounding: bool
     full_doc_mode: bool
     two_hop_concepts: list[str]
@@ -145,6 +168,7 @@ class AgenticRAGGraph:
 
     def _compile_graph(self):
         builder = StateGraph(AgentState)
+        builder.add_node("contextualize_query", self._contextualize_query)
         builder.add_node("subject_router", self._subject_router)
         builder.add_node("full_doc_loader", self._full_doc_loader)
         builder.add_node("two_hop_retriever", self._two_hop_retriever)
@@ -155,7 +179,8 @@ class AgenticRAGGraph:
         builder.add_node("query_rewriter", self._query_rewriter)
         builder.add_node("grounded_synthesizer", self._grounded_synthesizer)
 
-        builder.add_edge(START, "subject_router")
+        builder.add_edge(START, "contextualize_query")
+        builder.add_edge("contextualize_query", "subject_router")
         builder.add_conditional_edges(
             "subject_router",
             self._route_after_subject,
@@ -433,6 +458,120 @@ class AgenticRAGGraph:
 
         return selected
 
+    @staticmethod
+    def _fallback_contextualize(raw_query: str, recent_history: list[dict[str, str]]) -> str:
+        """Deterministic fallback that pulls prior questions/topics when LLM rewrite is unavailable."""
+        snippets: list[str] = []
+        for msg in reversed(recent_history):
+            content = (msg.get("content") or "").strip()
+            if not content:
+                continue
+            snippets.append(content[:900])
+            if len(snippets) >= 2:
+                break
+        if not snippets:
+            return raw_query
+        prior_context = " | ".join(reversed(snippets))
+        return f"{raw_query}\n\nPrior turn context: {prior_context}"
+
+    async def _contextualize_query(self, state: AgentState) -> dict[str, Any]:
+        """
+        Inspect up to the last 6 messages of conversation history and rewrite
+        follow-ups referencing prior turns into a self-contained retrieval query
+        before searching Qdrant/SQLite.
+        """
+        raw_query = state["query"].strip()
+        strict = state.get("strict_grounding", True)
+        allow_external = (not strict) or bool(_EXTERNAL_RESOURCE_RE.search(raw_query))
+
+        raw_history = state.get("history") or []
+        recent_history = [
+            {
+                "role": str(m.get("role", "user")).strip().lower(),
+                "content": str(m.get("content", "")).strip(),
+            }
+            for m in raw_history[-6:]
+            if isinstance(m, dict) and str(m.get("content", "")).strip()
+        ]
+
+        if not recent_history:
+            return {
+                "original_query": raw_query,
+                "query": raw_query,
+                "contextualized": False,
+                "allow_external": allow_external,
+            }
+
+        needs_rewrite = bool(_FOLLOWUP_REF_RE.search(raw_query)) or len(raw_query.split()) <= 12
+        if not needs_rewrite:
+            return {
+                "original_query": raw_query,
+                "query": raw_query,
+                "contextualized": False,
+                "allow_external": allow_external,
+            }
+
+        history_lines: list[str] = []
+        for msg in recent_history:
+            role_label = "User" if msg["role"] == "user" else "Assistant"
+            trimmed = msg["content"][:1600]
+            history_lines.append(f"{role_label}: {trimmed}")
+        history_block = "\n\n".join(history_lines)
+
+        prompt = (
+            "Given the recent conversation history and the user's latest follow-up message, "
+            "rewrite the latest message into a completely self-contained search and study query.\n"
+            "Rules:\n"
+            "1. If the user says 'answer those framed questions', 'explain point 2', 'now answer from the PDF', "
+            "or refers to 'them/those/that/above', explicitly copy or include the exact questions, numbered points, "
+            "and technical topics from the prior turn so document retrieval finds every relevant page.\n"
+            "2. Preserve whether the user asks to include external resources or general knowledge.\n"
+            "3. If the latest message is already completely standalone, return it unchanged.\n\n"
+            f"Conversation History (last {len(recent_history)} messages):\n{history_block}\n\n"
+            f"Latest User Message: {raw_query}\n\n"
+            'Respond strictly with JSON: {"rewritten_query": "<self-contained query>", "allow_external": true|false}'
+        )
+
+        rewritten = raw_query
+        try:
+            res = await self.llm_router.acomplete(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You contextualize follow-up study queries into self-contained retrieval "
+                            "queries containing exact prior questions and topics."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                tier="fast",
+                mode=state.get("mode"),
+                temperature=0.0,
+                max_tokens=450,
+                preferred_provider=state.get("provider"),
+            )
+            parsed = _parse_json_object(res.content)
+            if parsed and str(parsed.get("rewritten_query") or "").strip():
+                rewritten = str(parsed["rewritten_query"]).strip()
+                if parsed.get("allow_external") is True:
+                    allow_external = True
+            elif res.content.strip() and not res.content.strip().startswith("{"):
+                rewritten = res.content.strip()
+        except Exception as exc:
+            logger.warning("contextualize_query LLM fallback (%s)", exc)
+            rewritten = self._fallback_contextualize(raw_query, recent_history)
+
+        if rewritten == raw_query and _FOLLOWUP_REF_RE.search(raw_query):
+            rewritten = self._fallback_contextualize(raw_query, recent_history)
+
+        return {
+            "original_query": raw_query,
+            "query": rewritten,
+            "contextualized": rewritten != raw_query,
+            "allow_external": allow_external,
+        }
+
     async def _subject_router(self, state: AgentState) -> dict[str, Any]:
         requested = (state.get("requested_subject") or "").strip()
         if requested and requested.lower() != "all":
@@ -650,7 +789,9 @@ class AgenticRAGGraph:
 
         passages = state.get("passages") or []
         strict = state.get("strict_grounding", True)
-        if not passages or (strict and not state.get("is_relevant")):
+        allow_external = state.get("allow_external", False) or (not strict)
+
+        if (not passages or (strict and not state.get("is_relevant"))) and not allow_external:
             if on_token is not None:
                 await on_token(NOT_FOUND_MESSAGE)
             return {
@@ -659,35 +800,88 @@ class AgenticRAGGraph:
                 "model_used": None,
             }
 
-        xml_sources, citations = format_sources_xml(passages)
+        xml_sources, citations = format_sources_xml(passages) if passages else ("", [])
         study_mode = state.get("study_mode", "study")
-        style_instruction = (
-            "Format the response for quick exam revision: lead with a concise summary, "
-            "use crisp bullet points, highlight key definitions/formulas, and keep explanations focused."
-            if study_mode == "exam"
-            else "Provide a thorough, clear explanation structured with helpful markdown headings and examples."
-        )
-        grounding_instruction = (
-            f'If the provided sources do not contain the answer, respond exactly with: "{NOT_FOUND_MESSAGE}"'
-            if strict
-            else "If the sources only partially cover the question, answer what is supported with [id] citations and clearly note any missing details."
-        )
+        if study_mode == "exam":
+            style_instruction = (
+                "Format the response for quick exam revision: lead with a concise summary, "
+                "use crisp bullet points, highlight key definitions/formulas, and keep explanations focused."
+            )
+        elif study_mode == "eli5":
+            style_instruction = (
+                "Explain Like I'm 5 (ELI5): use simple everyday analogies, plain intuitive language, "
+                "and step-by-step bite-sized explanations before any technical terms, while still attaching "
+                "accurate [id] citations to document-grounded facts."
+            )
+        else:
+            style_instruction = (
+                "Provide a thorough, clear explanation structured with helpful markdown headings and examples."
+            )
+
+        if allow_external:
+            if passages:
+                grounding_instruction = (
+                    "External/supplemental mode is active: use the provided <source> excerpts as your primary "
+                    "grounded evidence with inline [id] citations (displayed as [File · p. X] pills), AND whenever "
+                    "the uploaded documents only partially answer the question or the user asked for external resources, "
+                    'add a clearly labeled "## Supplemental Explanation (External Resources)" section containing '
+                    "well-structured general conceptual answers kept strictly distinct from PDF-cited facts. "
+                    f'Never refuse with "{NOT_FOUND_MESSAGE}".'
+                )
+            else:
+                grounding_instruction = (
+                    "No matching passages were retrieved from the uploaded documents. Explicitly state that no "
+                    "direct match was found in the uploaded files, and then provide a helpful, clearly labeled "
+                    '"## Supplemental Explanation (External Resources)" answering the user\'s question clearly. '
+                    f'Do NOT stop at "{NOT_FOUND_MESSAGE}".'
+                )
+        else:
+            grounding_instruction = (
+                f'If the provided sources do not contain the answer, respond exactly with: "{NOT_FOUND_MESSAGE}"'
+            )
+
         system_prompt = (
             "You are a clear, systematic study assistant (modeled on Gemini/Claude). "
-            "Answer using the provided <source> excerpts from the user's PDFs:\n"
+            "Answer using the provided <source> excerpts from the user's documents:\n"
             "1. Lead with a crisp, direct summary answering the question.\n"
             "2. Organize details using clean numbered headings, structured bullet points, and Markdown tables "
             "(for comparisons such as Question Paper vs. Syllabus or pros/cons).\n"
-            '3. Attach concise inline [n] citations from the <source id="..."> tags next to every PDF-grounded fact '
+            '3. Attach concise inline [n] citations from the <source id="..."> tags next to every document-grounded fact '
             "and at the end of each topic/section or key bullet.\n"
             '4. End with a short, clearly labeled "## Extra Study Notes & Related Concepts" section containing '
-            "helpful conceptual explanations, exam tips, and connected topics (citing any related PDF pages with [n] "
-            "and keeping general conceptual explanations distinct from PDF-cited facts).\n"
+            "helpful conceptual explanations, exam tips, and connected topics (citing any related document pages with [n] "
+            "and keeping general conceptual explanations distinct from document-cited facts).\n"
             f"{style_instruction} {grounding_instruction}"
         )
-        user_prompt = (
+
+        recent_history = [
+            m
+            for m in (state.get("history") or [])[-6:]
+            if isinstance(m, dict) and str(m.get("content", "")).strip()
+        ]
+        history_section = ""
+        if recent_history:
+            formatted_hist = "\n".join(
+                f"{'User' if str(m.get('role')).lower() == 'user' else 'Assistant'}: {str(m.get('content', ''))[:900]}"
+                for m in recent_history
+            )
+            history_section = f"Recent Conversation Context:\n{formatted_hist}\n\n"
+
+        original_query = state.get("original_query") or state["query"]
+        question_block = (
+            f"User Follow-up: {original_query}\nResolved Retrieval Query: {state['query']}"
+            if original_query != state["query"]
+            else f"Question: {state['query']}"
+        )
+        sources_block = (
             f"Sources:\n{xml_sources}\n\n"
-            f"Question: {state['query']}\n\n"
+            if xml_sources
+            else "Sources:\n(No matching document excerpts retrieved.)\n\n"
+        )
+        user_prompt = (
+            f"{sources_block}"
+            f"{history_section}"
+            f"{question_block}\n\n"
             "Provide a complete, well-structured answer with inline [id] citations:"
         )
         messages = [
@@ -730,12 +924,13 @@ class AgenticRAGGraph:
     async def stream_chat(
         self,
         query: str,
+        history: Optional[list[dict[str, str]]] = None,
         subject: Optional[str] = None,
         doc_id: Optional[str] = None,
         attached_doc_ids: Optional[list[str]] = None,
         mode: Optional[LLMMode] = None,
         provider: Optional[ProviderPreference] = None,
-        study_mode: Literal["study", "exam"] = "study",
+        study_mode: Literal["study", "exam", "eli5"] = "study",
         strict_grounding: bool = True,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """
@@ -749,8 +944,21 @@ class AgenticRAGGraph:
         async def on_token(token: str) -> None:
             await event_queue.put(("token", {"token": token}))
 
+        normalized_history = [
+            {
+                "role": str(m.get("role", "user")).strip().lower(),
+                "content": str(m.get("content", "")).strip(),
+            }
+            for m in (history or [])[-6:]
+            if isinstance(m, dict) and str(m.get("content", "")).strip()
+        ]
+
         initial_state: AgentState = {
             "query": query,
+            "original_query": query,
+            "history": normalized_history,
+            "contextualized": False,
+            "allow_external": not strict_grounding,
             "requested_subject": subject,
             "target_subject": None,
             "doc_id": doc_id,
@@ -784,6 +992,8 @@ class AgenticRAGGraph:
                     for node_name, node_output in update.items():
                         if isinstance(node_output, dict):
                             final_state.update(node_output)
+                        if node_name == "contextualize_query" and not normalized_history:
+                            continue
                         await event_queue.put(
                             ("trace", self._summarize_trace(node_name, final_state))
                         )
@@ -804,7 +1014,14 @@ class AgenticRAGGraph:
                 )
             except Exception as exc:
                 logger.exception("Agent stream failed")
-                await event_queue.put(("error", {"detail": str(exc)}))
+                safe_detail = sanitize_error_message(
+                    exc,
+                    secrets=(
+                        getattr(self.llm_router, "groq_api_key", None),
+                        getattr(self.llm_router, "gemini_api_key", None),
+                    ),
+                )
+                await event_queue.put(("error", {"detail": safe_detail}))
             finally:
                 await event_queue.put(None)
 
@@ -826,7 +1043,12 @@ class AgenticRAGGraph:
     @staticmethod
     def _summarize_trace(node_name: str, state: dict[str, Any]) -> dict[str, Any]:
         payload: dict[str, Any] = {"node": node_name}
-        if node_name == "subject_router":
+        if node_name == "contextualize_query":
+            payload["contextualized"] = bool(state.get("contextualized"))
+            payload["allow_external"] = bool(state.get("allow_external"))
+            if state.get("contextualized"):
+                payload["rewritten_query"] = state.get("query", "")[:240]
+        elif node_name == "subject_router":
             payload["target_subject"] = state.get("target_subject") or "all"
         elif node_name == "full_doc_loader":
             payload["passages_count"] = len(state.get("passages", []))

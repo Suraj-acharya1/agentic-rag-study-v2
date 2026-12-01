@@ -543,8 +543,13 @@ export function Sidebar({
                         }`}
                       />
                       <span className="truncate">{chat.title}</span>
+                      {chat.subject && (
+                        <span className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+                          {chat.subject}
+                        </span>
+                      )}
                       {chat.pinned && (
-                        <Pin className="h-3 w-3 shrink-0 text-[#3B82F6]" />
+                        <Pin className="h-3 w-3 shrink-0 text-[var(--accent-blue)]" />
                       )}
                     </button>
                     <button
@@ -600,12 +605,16 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Floating Gemini-style Context Menu (#1E1E22, rounded-xl) */}
+      {/* Floating Gemini-style Context Menu */}
       {contextMenu && (
         <div
           ref={menuRef}
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          className="fixed z-50 w-48 rounded-xl border border-[var(--border-subtle)] bg-[#1E1E22] p-1.5 shadow-2xl text-[#F4F4F5]"
+          style={{
+            left: contextMenu.x,
+            top: contextMenu.y,
+            boxShadow: "var(--shadow-popover)",
+          }}
+          className="fixed z-50 w-48 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-primary)]"
         >
           {contextMenu.kind === "subject" ? (
             <>
@@ -640,7 +649,7 @@ export function Sidebar({
                   setContextMenu(null);
                 }}
               />
-              <div className="my-1 border-t border-[#2A2A2E]" />
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
               <ContextMenuItem
                 icon={<Trash2 className="h-3.5 w-3.5" />}
                 label="Delete"
@@ -687,7 +696,7 @@ export function Sidebar({
                   setContextMenu(null);
                 }}
               />
-              <div className="my-1 border-t border-[#2A2A2E]" />
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
               <ContextMenuItem
                 icon={<Trash2 className="h-3.5 w-3.5" />}
                 label="Delete"
@@ -722,11 +731,11 @@ function ContextMenuItem({
       onClick={onClick}
       className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
         danger
-          ? "text-rose-400 hover:bg-rose-500/15"
-          : "text-[#F4F4F5] hover:bg-[#2A2A2E]"
+          ? "text-rose-500 hover:bg-rose-500/12"
+          : "text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
       }`}
     >
-      <span className={danger ? "text-rose-400" : "text-[#9CA3AF]"}>
+      <span className={danger ? "text-rose-500" : "text-[var(--text-muted)]"}>
         {icon}
       </span>
       <span>{label}</span>

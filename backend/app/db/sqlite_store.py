@@ -121,6 +121,14 @@ class SQLiteStore:
 
                 CREATE INDEX IF NOT EXISTS idx_child_chunks_subject_doc
                     ON child_chunks(subject, doc_id);
+
+                CREATE TABLE IF NOT EXISTS shares (
+                    share_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    subject TEXT,
+                    messages_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -385,6 +393,65 @@ class SQLiteStore:
                     ),
                 )
             return int(cur.rowcount)
+
+    def get_subject_counts(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT subject, COUNT(*) AS document_count, COALESCE(SUM(page_count), 0) AS total_pages
+                FROM documents
+                GROUP BY subject
+                ORDER BY subject COLLATE NOCASE ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "subject": str(row["subject"]),
+                "document_count": int(row["document_count"]),
+                "total_pages": int(row["total_pages"]),
+            }
+            for row in rows
+        ]
+
+    def save_share(
+        self,
+        share_id: str,
+        title: str,
+        subject: Optional[str],
+        messages: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO shares (share_id, title, subject, messages_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (share_id, title, subject, json.dumps(list(messages)), created_at),
+            )
+        return {
+            "share_id": share_id,
+            "title": title,
+            "subject": subject,
+            "messages": list(messages),
+            "created_at": created_at,
+        }
+
+    def get_share(self, share_id: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM shares WHERE share_id = ?",
+                (share_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "share_id": str(row["share_id"]),
+            "title": str(row["title"]),
+            "subject": row["subject"],
+            "messages": json.loads(row["messages_json"]),
+            "created_at": str(row["created_at"]),
+        }
 
     def get_stats(self) -> dict[str, int]:
         with self._connect() as conn:

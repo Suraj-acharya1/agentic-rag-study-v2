@@ -1,19 +1,28 @@
 import type {
+  ChatHistoryItem,
+  ChatMessage,
   CitationItem,
   DocumentItem,
+  DocumentPagesResponse,
   FlashcardsResponse,
   HealthResponse,
   LLMMode,
   ProviderPreference,
   SearchTestResponse,
+  SharePayload,
   StudyMode,
+  SubjectCountItem,
   TraceStep,
+  UploadJobStatus,
   UploadResponse,
 } from "@/types/rag";
 
 export const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
 ).replace(/\/$/, "");
+
+export const ACCEPTED_UPLOAD_EXTENSIONS =
+  ".pdf,.pptx,.docx,.txt,.md,.png,.jpg,.jpeg,.webp,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,image/png,image/jpeg,image/webp";
 
 export function getPdfUrl(docId: string): string {
   return `${API_BASE_URL}/pdf/${encodeURIComponent(docId)}`;
@@ -45,6 +54,23 @@ export async function fetchDocuments(subject?: string): Promise<DocumentItem[]> 
   return res.json();
 }
 
+export async function fetchSubjects(): Promise<SubjectCountItem[]> {
+  const res = await fetch(`${API_BASE_URL}/subjects`, { cache: "no-store" });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function fetchDocumentPages(
+  docId: string
+): Promise<DocumentPagesResponse> {
+  const res = await fetch(
+    `${API_BASE_URL}/documents/${encodeURIComponent(docId)}/pages`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
 export async function uploadPdf(
   file: File,
   subject: string
@@ -61,17 +87,121 @@ export async function uploadPdf(
   return res.json();
 }
 
-export async function deleteDocument(docId: string): Promise<void> {
-  const res = await fetch(`${API_BASE_URL}/documents/${encodeURIComponent(docId)}`, {
-    method: "DELETE",
+export async function enqueueUpload(
+  file: File,
+  subject: string
+): Promise<UploadJobStatus> {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("subject", subject);
+  formData.append("background", "true");
+
+  const res = await fetch(`${API_BASE_URL}/upload`, {
+    method: "POST",
+    body: formData,
   });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function fetchUploadStatus(
+  jobId: string
+): Promise<UploadJobStatus> {
+  const res = await fetch(
+    `${API_BASE_URL}/upload/status/${encodeURIComponent(jobId)}`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function watchUploadJob(
+  jobId: string,
+  onUpdate: (job: UploadJobStatus) => void
+): Promise<UploadJobStatus> {
+  const isTerminal = (
+    job: UploadJobStatus | null
+  ): job is UploadJobStatus =>
+    job !== null && (job.status === "completed" || job.status === "failed");
+
+  let latest: UploadJobStatus | null = null;
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/upload/events/${encodeURIComponent(jobId)}`,
+      { cache: "no-store" }
+    );
+    if (res.ok && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      const handleBlock = (rawBlock: string) => {
+        const trimmed = rawBlock.trim();
+        if (!trimmed) return;
+        const dataLines: string[] = [];
+        for (const line of trimmed.split(/\r?\n/)) {
+          if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (dataLines.length === 0) return;
+        const parsed = JSON.parse(dataLines.join("\n")) as UploadJobStatus;
+        latest = parsed;
+        onUpdate(parsed);
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() ?? "";
+        for (const part of parts) {
+          handleBlock(part);
+        }
+        if (isTerminal(latest)) {
+          return latest;
+        }
+      }
+      if (buffer.trim()) {
+        handleBlock(buffer);
+      }
+      if (isTerminal(latest)) {
+        return latest;
+      }
+    }
+  } catch {
+    // Fall back to polling below
+  }
+
+  // Polling fallback
+  while (true) {
+    const status = await fetchUploadStatus(jobId);
+    onUpdate(status);
+    if (status.status === "completed" || status.status === "failed") {
+      return status;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 450));
+  }
+}
+
+export async function deleteDocument(docId: string): Promise<void> {
+  const res = await fetch(
+    `${API_BASE_URL}/documents/${encodeURIComponent(docId)}`,
+    { method: "DELETE" }
+  );
   if (!res.ok) throw new Error(await parseErrorDetail(res));
 }
 
 export async function renameSubject(
   oldSubject: string,
   newSubject: string
-): Promise<{ status: string; old_subject: string; new_subject: string; updated_documents: number }> {
+): Promise<{
+  status: string;
+  old_subject: string;
+  new_subject: string;
+  updated_documents: number;
+}> {
   const res = await fetch(`${API_BASE_URL}/subjects/rename`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -106,6 +236,7 @@ export async function searchTest(params: {
 
 export interface StreamChatParams {
   message: string;
+  history?: ChatHistoryItem[];
   subject?: string | null;
   doc_id?: string | null;
   attached_doc_ids?: string[];
@@ -138,6 +269,7 @@ export async function streamChat(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       message: params.message,
+      history: (params.history ?? []).slice(-6),
       subject: params.subject || null,
       doc_id: params.doc_id || null,
       attached_doc_ids: params.attached_doc_ids ?? [],
@@ -227,6 +359,29 @@ export async function generateFlashcards(params: {
       provider: params.provider || "auto",
     }),
   });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function createShare(payload: {
+  title: string;
+  subject: string | null;
+  messages: ChatMessage[];
+}): Promise<SharePayload> {
+  const res = await fetch(`${API_BASE_URL}/shares`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function fetchShare(shareId: string): Promise<SharePayload> {
+  const res = await fetch(
+    `${API_BASE_URL}/shares/${encodeURIComponent(shareId)}`,
+    { cache: "no-store" }
+  );
   if (!res.ok) throw new Error(await parseErrorDetail(res));
   return res.json();
 }

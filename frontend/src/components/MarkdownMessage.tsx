@@ -200,7 +200,7 @@ function CornerSourceCaption({
   }
 
   return (
-    <div className="mt-1 flex flex-wrap justify-end gap-x-3 gap-y-0.5 text-[11px] text-[#8E93A0]">
+    <div className="mt-1 flex flex-wrap justify-end gap-x-3 gap-y-0.5 text-[11px] text-[var(--text-muted)]">
       {grouped.map((g) => (
         <span key={g.doc_id} className="inline-flex items-center gap-1">
           <span>Fetched from {g.file_name} ·</span>
@@ -212,7 +212,7 @@ function CornerSourceCaption({
                 <button
                   type="button"
                   onClick={() => onCitationClick?.(target)}
-                  className="hover:text-[#60A5FA] transition-colors cursor-pointer underline decoration-[#34363E] underline-offset-2"
+                  className="hover:text-[var(--accent-blue)] transition-colors cursor-pointer underline decoration-[var(--border-pill)] underline-offset-2"
                 >
                   p. {pageNum}
                 </button>
@@ -417,7 +417,7 @@ export function MarkdownMessage({
                     type="button"
                     onClick={() => onCitationClick?.(citation)}
                     title={`${citation.file_name} — Page ${citation.page_number} (${citation.section_heading})`}
-                    className="mx-0.5 inline-flex items-center gap-1 rounded-full border border-[#34363E] bg-[#222328] px-2 py-0.5 align-baseline text-xs font-medium leading-tight text-[#C8CCD4] hover:border-[#60A5FA] hover:text-white transition-colors cursor-pointer"
+                    className="mx-0.5 inline-flex items-center gap-1 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2 py-0.5 align-baseline text-xs font-medium leading-tight text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
                   >
                     <FileText className="h-3 w-3 shrink-0 opacity-75" />
                     <span>{children}</span>

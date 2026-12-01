@@ -8,8 +8,12 @@ import {
   FileText,
   X,
 } from "lucide-react";
-import { API_BASE_URL } from "@/lib/api";
-import type { ActivePdfTarget, DocumentItem } from "@/types/rag";
+import { API_BASE_URL, fetchDocumentPages } from "@/lib/api";
+import type {
+  ActivePdfTarget,
+  DocumentItem,
+  DocumentPageItem,
+} from "@/types/rag";
 
 interface PdfArtifactPanelProps {
   target: ActivePdfTarget | null;
@@ -18,6 +22,9 @@ interface PdfArtifactPanelProps {
   onSelectDocument: (target: ActivePdfTarget) => void;
   onClose: () => void;
 }
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
+const PDF_EXT_RE = /\.pdf$/i;
 
 export function PdfArtifactPanel({
   target,
@@ -57,8 +64,9 @@ export function PdfArtifactPanel({
   const [pageInput, setPageInput] = useState<string>(
     String(effectiveTarget?.page_number || 1)
   );
+  const [extractedPages, setExtractedPages] = useState<DocumentPageItem[]>([]);
 
-  // Sync parent state when auto-selecting a PDF on panel open or upload
+  // Sync parent state when auto-selecting a doc on panel open or upload
   useEffect(() => {
     if (!target && defaultDoc) {
       onSelectDocument({
@@ -72,6 +80,9 @@ export function PdfArtifactPanel({
 
   const targetDocId = effectiveTarget?.doc_id;
   const targetPage = effectiveTarget?.page_number;
+  const targetFileName = effectiveTarget?.file_name || "";
+  const isPdf = PDF_EXT_RE.test(targetFileName);
+  const isImage = IMAGE_EXT_RE.test(targetFileName);
 
   useEffect(() => {
     if (targetDocId && targetPage) {
@@ -79,6 +90,24 @@ export function PdfArtifactPanel({
       setPageInput(String(targetPage));
     }
   }, [targetDocId, targetPage]);
+
+  useEffect(() => {
+    if (!targetDocId || isPdf) {
+      setExtractedPages([]);
+      return;
+    }
+    let cancelled = false;
+    fetchDocumentPages(targetDocId)
+      .then((res) => {
+        if (!cancelled) setExtractedPages(res.pages);
+      })
+      .catch(() => {
+        if (!cancelled) setExtractedPages([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetDocId, isPdf]);
 
   const totalPages = activeDocRecord?.page_count || 0;
 
@@ -101,16 +130,21 @@ export function PdfArtifactPanel({
     }
   };
 
-  const iframeSrc = effectiveTarget
-    ? `${API_BASE_URL}/pdf/${encodeURIComponent(effectiveTarget.doc_id)}#page=${pageNumber}`
+  const fileUrl = effectiveTarget
+    ? `${API_BASE_URL}/pdf/${encodeURIComponent(effectiveTarget.doc_id)}`
     : null;
+  const iframeSrc = fileUrl && isPdf ? `${fileUrl}#page=${pageNumber}` : fileUrl;
+  const currentExtractedPage =
+    extractedPages.find((p) => p.page_number === pageNumber) ||
+    extractedPages[0] ||
+    null;
 
   return (
-    <aside className="flex h-full w-[44%] min-w-[360px] max-w-[680px] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
-      {/* Header with PDF Switcher */}
+    <aside className="no-print flex h-full w-[44%] min-w-[360px] max-w-[680px] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+      {/* Header with Document Switcher */}
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          <FileText className="h-4 w-4 shrink-0 text-[#D97757]" />
+          <FileText className="h-4 w-4 shrink-0 text-[var(--accent-coral)]" />
           {documents.length > 0 ? (
             <select
               value={effectiveTarget?.doc_id || ""}
@@ -125,7 +159,7 @@ export function PdfArtifactPanel({
                   });
                 }
               }}
-              className="max-w-[260px] truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] focus:border-[#3B82F6] focus:outline-none"
+              className="max-w-[260px] truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--accent-blue)] focus:outline-none"
             >
               {documents.map((doc) => (
                 <option key={doc.doc_id} value={doc.doc_id}>
@@ -135,7 +169,7 @@ export function PdfArtifactPanel({
             </select>
           ) : (
             <span className="truncate text-xs font-medium text-[var(--text-primary)]">
-              {effectiveTarget?.file_name || "PDF Viewer"}
+              {effectiveTarget?.file_name || "Document Viewer"}
             </span>
           )}
         </div>
@@ -146,7 +180,7 @@ export function PdfArtifactPanel({
               href={iframeSrc}
               target="_blank"
               rel="noreferrer"
-              title="Open PDF in new tab"
+              title="Open file in new tab"
               className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors"
             >
               <ExternalLink className="h-3.5 w-3.5" />
@@ -155,7 +189,7 @@ export function PdfArtifactPanel({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close PDF viewer"
+            aria-label="Close document viewer"
             className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
           >
             <X className="h-4 w-4" />
@@ -181,7 +215,7 @@ export function PdfArtifactPanel({
                 value={pageInput}
                 onChange={(e) => setPageInput(e.target.value)}
                 onBlur={handlePageSubmit}
-                className="w-11 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-center text-xs text-[var(--text-primary)] focus:border-[#3B82F6] focus:outline-none"
+                className="w-11 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-center text-xs text-[var(--text-primary)] focus:border-[var(--accent-blue)] focus:outline-none"
               />
               <span className="text-[var(--text-muted)]">
                 / {totalPages || "—"}
@@ -198,7 +232,7 @@ export function PdfArtifactPanel({
           </div>
 
           {effectiveTarget.subject && (
-            <span className="rounded-full bg-[#3B82F6]/15 px-2.5 py-0.5 text-[11px] font-medium text-[#3B82F6]">
+            <span className="rounded-full bg-[var(--accent-blue)]/15 px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-blue)]">
               {effectiveTarget.subject}
             </span>
           )}
@@ -207,31 +241,76 @@ export function PdfArtifactPanel({
 
       {/* Optional snippet banner */}
       {effectiveTarget?.highlight_snippet && (
-        <div className="border-b border-[var(--border-subtle)] bg-[#D97757]/8 px-3.5 py-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
-          <span className="font-medium text-[#D97757]">Cited excerpt: </span>
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--accent-coral)]/10 px-3.5 py-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+          <span className="font-medium text-[var(--accent-coral)]">
+            Cited excerpt:{" "}
+          </span>
           <span className="line-clamp-2">{effectiveTarget.highlight_snippet}</span>
         </div>
       )}
 
-      {/* Native Browser PDF Iframe */}
+      {/* Document Content Viewer */}
       <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-        {!iframeSrc || !effectiveTarget ? (
+        {!fileUrl || !effectiveTarget ? (
           <div className="flex flex-1 flex-col items-center justify-center text-center px-6">
             <FileText className="h-10 w-10 text-[var(--text-muted)]/50 mb-3" />
             <p className="text-sm font-medium text-[var(--text-primary)]">
-              No PDF uploaded yet
+              No document uploaded yet
             </p>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
-              Upload a PDF via the + menu or PDF Library to view it here.
+              Drop files anywhere or upload via the + menu to inspect them here.
             </p>
           </div>
-        ) : (
+        ) : isPdf ? (
           <iframe
             key={`${effectiveTarget.doc_id}-${pageNumber}`}
-            src={iframeSrc}
+            src={iframeSrc || undefined}
             title={effectiveTarget.file_name}
             className="h-full w-full flex-1 border-0 bg-white"
           />
+        ) : isImage ? (
+          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={fileUrl}
+                alt={effectiveTarget.file_name}
+                className="mx-auto max-h-[380px] w-auto rounded-xl object-contain"
+              />
+            </div>
+            {currentExtractedPage && (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <div className="mb-2 text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                  Extracted Text &amp; Notes
+                </div>
+                <pre className="whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-primary)] font-sans">
+                  {currentExtractedPage.content}
+                </pre>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex-1 overflow-y-auto p-5">
+            {currentExtractedPage ? (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    {currentExtractedPage.heading || `Page ${pageNumber}`}
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    Page {currentExtractedPage.page_number}
+                  </span>
+                </div>
+                <pre className="whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--text-primary)] font-sans">
+                  {currentExtractedPage.content}
+                </pre>
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--text-muted)] text-center py-8">
+                Loading extracted document text…
+              </p>
+            )}
+          </div>
         )}
       </div>
     </aside>

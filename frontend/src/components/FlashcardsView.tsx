@@ -42,9 +42,9 @@ interface FlashcardsViewProps {
 }
 
 const DIFFICULTY_BADGES: Record<string, string> = {
-  Easy: "border-emerald-500/35 bg-emerald-500/12 text-emerald-300",
-  Medium: "border-amber-500/35 bg-amber-500/12 text-amber-300",
-  Hard: "border-rose-500/35 bg-rose-500/12 text-rose-300",
+  Easy: "border-emerald-500/35 bg-emerald-500/12 text-emerald-500",
+  Medium: "border-amber-500/35 bg-amber-500/12 text-amber-500",
+  Hard: "border-rose-500/35 bg-rose-500/12 text-rose-500",
 };
 
 export function FlashcardsView({
@@ -290,32 +290,32 @@ export function FlashcardsView({
                 >
                   {/* Front */}
                   <div
-                    className="absolute inset-0 flex flex-col justify-between rounded-3xl border border-[var(--border-subtle)] bg-[#1E1E22] p-6 shadow-xl"
+                    className="absolute inset-0 flex flex-col justify-between rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-xl"
                     style={{ backfaceVisibility: "hidden" }}
                   >
-                    <span className="text-[11px] font-medium uppercase tracking-wider text-[#9CA3AF]">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
                       Prompt · Click or press Space to flip
                     </span>
-                    <p className="font-serif-display text-xl sm:text-2xl text-center text-[#F4F4F5] leading-snug px-4">
+                    <p className="font-serif-display text-xl sm:text-2xl text-center text-[var(--text-primary)] leading-snug px-4">
                       {activeCard.front}
                     </p>
-                    <div className="flex justify-end text-[11px] text-[#8E93A0]">
+                    <div className="flex justify-end text-[11px] text-[var(--text-muted)]">
                       <span>{activeCard.file_name}</span>
                     </div>
                   </div>
 
                   {/* Back */}
                   <div
-                    className="absolute inset-0 flex flex-col justify-between rounded-3xl border border-[#3B82F6]/40 bg-[#18191E] p-6 shadow-xl"
+                    className="absolute inset-0 flex flex-col justify-between rounded-3xl border border-[var(--accent-blue)]/40 bg-[var(--bg-sidebar)] p-6 shadow-xl"
                     style={{
                       backfaceVisibility: "hidden",
                       transform: "rotateY(180deg)",
                     }}
                   >
-                    <span className="text-[11px] font-medium uppercase tracking-wider text-[#60A5FA]">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--accent-blue)]">
                       Answer
                     </span>
-                    <p className="text-[15px] leading-relaxed text-[#F4F4F5] text-center px-4 overflow-y-auto">
+                    <p className="text-[15px] leading-relaxed text-[var(--text-primary)] text-center px-4 overflow-y-auto">
                       {activeCard.back}
                     </p>
                     <div className="flex justify-end">
@@ -330,7 +330,7 @@ export function FlashcardsView({
                             highlight_snippet: activeCard.back,
                           });
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-[#34363E] bg-[#222328] px-2.5 py-0.5 text-[11px] text-[#C8CCD4] hover:border-[#60A5FA] hover:text-white transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2.5 py-0.5 text-[11px] text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
                       >
                         <FileText className="h-3 w-3 opacity-75" />
                         <span>
@@ -378,7 +378,12 @@ export function FlashcardsView({
                   <button
                     type="button"
                     onClick={() => markCard("review_again")}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium hover:opacity-90 cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--badge-warn-bg)",
+                      borderColor: "var(--badge-warn-border)",
+                      color: "var(--badge-warn-text)",
+                    }}
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>Review again</span>
@@ -386,7 +391,12 @@ export function FlashcardsView({
                   <button
                     type="button"
                     onClick={() => markCard("got_it")}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/22 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium hover:opacity-90 cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--badge-success-bg)",
+                      borderColor: "var(--badge-success-border)",
+                      color: "var(--badge-success-text)",
+                    }}
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     <span>Got it</span>
@@ -434,15 +444,15 @@ export function FlashcardsView({
                           })
                         }
                         title={`${link.from_file} · p. ${link.from_page}`}
-                        className="inline-flex items-center gap-1 rounded-full border border-[#34363E] bg-[#222328] px-2.5 py-0.5 font-medium text-[#C8CCD4] hover:border-[#60A5FA] hover:text-white transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2.5 py-0.5 font-medium text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
                       >
                         <span>{link.from_topic}</span>
-                        <span className="text-[#8E93A0]">
+                        <span className="opacity-75">
                           [p. {link.from_page}]
                         </span>
                       </button>
 
-                      <span className="font-mono-code text-[11px] text-[#60A5FA]">
+                      <span className="font-mono-code text-[11px] text-[var(--accent-blue)]">
                         --{link.relation}--&gt;
                       </span>
 
@@ -457,10 +467,10 @@ export function FlashcardsView({
                           })
                         }
                         title={`${link.to_file} · p. ${link.to_page}`}
-                        className="inline-flex items-center gap-1 rounded-full border border-[#34363E] bg-[#222328] px-2.5 py-0.5 font-medium text-[#C8CCD4] hover:border-[#60A5FA] hover:text-white transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2.5 py-0.5 font-medium text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
                       >
                         <span>{link.to_topic}</span>
-                        <span className="text-[#8E93A0]">
+                        <span className="opacity-75">
                           [p. {link.to_page}]
                         </span>
                       </button>

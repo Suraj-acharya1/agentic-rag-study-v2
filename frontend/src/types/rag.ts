@@ -1,6 +1,6 @@
 export type LLMMode = "auto" | "cloud" | "offline";
 export type ProviderPreference = "auto" | "groq" | "gemini" | "ollama";
-export type StudyMode = "study" | "exam";
+export type StudyMode = "study" | "exam" | "eli5";
 export type ThemeMode = "dark" | "light";
 
 export interface DocumentItem {
@@ -24,6 +24,44 @@ export interface UploadResponse {
   scanned_pages: number[];
   ocr_pages: number[];
   warnings: string[];
+}
+
+export interface UploadJobStatus {
+  job_id: string;
+  doc_id: string;
+  file_name: string;
+  subject: string;
+  status:
+    | "queued"
+    | "parsing"
+    | "chunking"
+    | "indexing"
+    | "completed"
+    | "failed";
+  stage: string;
+  progress: number;
+  result?: UploadResponse | null;
+  error?: string | null;
+}
+
+export interface SubjectCountItem {
+  subject: string;
+  document_count: number;
+  total_pages: number;
+}
+
+export interface DocumentPageItem {
+  page_number: number;
+  heading: string;
+  content: string;
+}
+
+export interface DocumentPagesResponse {
+  doc_id: string;
+  file_name: string;
+  subject: string;
+  page_count: number;
+  pages: DocumentPageItem[];
 }
 
 export interface SearchHit {
@@ -89,6 +127,9 @@ export interface SavedCitation extends CitationItem {
 
 export interface TraceStep {
   node: string;
+  contextualized?: boolean;
+  allow_external?: boolean;
+  rewritten_query?: string;
   target_subject?: string;
   sub_queries?: string[];
   candidates_count?: number;
@@ -101,6 +142,11 @@ export interface TraceStep {
   rewritten_queries?: string[];
   model?: string | null;
   citations_count?: number;
+}
+
+export interface ChatHistoryItem {
+  role: "user" | "assistant";
+  content: string;
 }
 
 export interface ChatMessage {
@@ -124,6 +170,14 @@ export interface ChatThread {
   created_at: string;
   updated_at: string;
   messages: ChatMessage[];
+}
+
+export interface SharePayload {
+  share_id: string;
+  title: string;
+  subject: string | null;
+  messages: ChatMessage[];
+  created_at: string;
 }
 
 export interface UploadedAttachment {

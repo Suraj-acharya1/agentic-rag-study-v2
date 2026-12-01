@@ -8,11 +8,15 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
+  FileDown,
   FileText,
   FolderOpen,
   Layers,
-  Loader2,
+  Link2,
   PanelLeftOpen,
+  Printer,
+  Share2,
   Sparkles,
 } from "lucide-react";
 import { Composer } from "@/components/Composer";
@@ -24,6 +28,7 @@ import type {
   SavedCitation,
   ToastNotification,
   TraceStep,
+  UploadJobStatus,
   UserPreferences,
 } from "@/types/rag";
 
@@ -45,6 +50,13 @@ interface ChatWorkspaceProps {
   isPdfPanelOpen: boolean;
   onTogglePdfPanel: () => void;
   onQuickUploadFiles: (files: FileList, subject: string) => Promise<void>;
+  onSummarizeActiveDocs: () => void;
+  onQuizActiveDocs: () => void;
+  onExportPdf: () => void;
+  onExportMarkdown: () => void;
+  onExportAnki: () => void;
+  onCreateShareLink: () => Promise<void>;
+  uploadJobs: UploadJobStatus[];
   attachedDocs: DocumentItem[];
   onOpenAttachedDoc: (doc: DocumentItem) => void;
   onRemoveAttachedDoc: (docId: string) => void;
@@ -57,9 +69,10 @@ interface ChatWorkspaceProps {
 }
 
 const NODE_LABELS: Record<string, string> = {
+  contextualize_query: "Follow-Up Context Resolver",
   subject_router: "Subject Router",
   full_doc_loader: "Fast Full-Document Loader",
-  two_hop_retriever: "Two-Hop Cross-PDF Retriever",
+  two_hop_retriever: "Two-Hop Cross-Document Retriever",
   query_decomposer: "Query Decomposer",
   hybrid_retriever: "Hybrid Retriever (Qdrant + BM25 + RRF)",
   reranker: "Cross-Encoder Reranker + Parent Hydration",
@@ -68,7 +81,48 @@ const NODE_LABELS: Record<string, string> = {
   grounded_synthesizer: "Grounded Synthesizer",
 };
 
+const LIVE_STEP_LABELS: Record<string, string> = {
+  contextualize_query: "Resolving follow-up context...",
+  subject_router: "Scoping subject folders...",
+  full_doc_loader: "Reviewing your PDFs...",
+  two_hop_retriever: "Tracing connected topics across PDFs...",
+  query_decomposer: "Breaking down study questions...",
+  hybrid_retriever: "Retrieving relevant pages...",
+  reranker: "Ranking best passages...",
+  crag_grader: "Verifying citations...",
+  query_rewriter: "Refining search terms...",
+  grounded_synthesizer: "Composing grounded answer...",
+};
+
+function getLiveThinkingLabel(traces?: TraceStep[]): string {
+  if (!traces || traces.length === 0) {
+    return "Reviewing your PDFs...";
+  }
+  const latest = traces[traces.length - 1];
+  return LIVE_STEP_LABELS[latest.node] || "Verifying citations...";
+}
+
+function ThinkingDotPulse({ label }: { label: string }) {
+  return (
+    <div className="inline-flex items-center gap-2.5 text-sm text-[var(--text-muted)]">
+      <span className="inline-flex items-center gap-1" aria-hidden="true">
+        <span className="thinking-dot h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
+        <span className="thinking-dot thinking-dot-delay-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
+        <span className="thinking-dot thinking-dot-delay-2 h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
+      </span>
+      <span className="text-xs font-medium text-[var(--text-muted)]">
+        {label}
+      </span>
+    </div>
+  );
+}
+
 function formatTraceDetail(step: TraceStep): string {
+  if (step.node === "contextualize_query") {
+    return step.contextualized
+      ? "Rewrote follow-up into self-contained query"
+      : "Standalone query";
+  }
   if (step.node === "subject_router") {
     return `Scope: ${step.target_subject || "all"}`;
   }
@@ -76,7 +130,7 @@ function formatTraceDetail(step: TraceStep): string {
     return `Loaded all ${step.passages_count ?? 0} page(s) in 1 pass`;
   }
   if (step.node === "two_hop_retriever") {
-    return `Cross-PDF hop · ${step.passages_count ?? 0} passages`;
+    return `Cross-doc hop · ${step.passages_count ?? 0} passages`;
   }
   if (step.node === "query_decomposer") {
     return `${step.sub_queries?.length || 1} sub-query(s)`;
@@ -113,7 +167,7 @@ function ReasoningAccordion({
   const [open, setOpen] = useState(false);
 
   return (
-    <div className="mb-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 overflow-hidden">
+    <div className="mb-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 overflow-hidden">
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
@@ -121,12 +175,18 @@ function ReasoningAccordion({
       >
         <span className="flex items-center gap-2 font-medium">
           {isStreaming ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3B82F6]" />
+            <span className="inline-flex items-center gap-1" aria-hidden="true">
+              <span className="thinking-dot h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
+              <span className="thinking-dot thinking-dot-delay-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
+              <span className="thinking-dot thinking-dot-delay-2 h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
+            </span>
           ) : (
-            <BrainCircuit className="h-3.5 w-3.5 text-[#3B82F6]" />
+            <BrainCircuit className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
           )}
           <span>
-            Agent Reasoning ({traces.length} step{traces.length === 1 ? "" : "s"})
+            {isStreaming
+              ? getLiveThinkingLabel(traces)
+              : `Agent Reasoning (${traces.length} step${traces.length === 1 ? "" : "s"})`}
           </span>
         </span>
         {open ? (
@@ -144,7 +204,7 @@ function ReasoningAccordion({
               className="flex items-start justify-between gap-3 text-xs"
             >
               <span className="flex items-center gap-2 text-[var(--text-primary)]">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
                 <span>{NODE_LABELS[step.node] || step.node}</span>
               </span>
               <span className="text-right text-[var(--text-muted)]">
@@ -177,21 +237,21 @@ function SourcesCollapseBar({
 }) {
   const [expanded, setExpanded] = useState(false);
 
-  const uniquePdfCount = useMemo(
+  const uniqueDocCount = useMemo(
     () => new Set(sources.map((s) => s.doc_id)).size,
     [sources]
   );
 
   return (
-    <div className="mt-4 pt-2.5 border-t border-[var(--border-subtle)]">
+    <div className="flex-1 min-w-0">
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
-          className="inline-flex items-center gap-1.5 text-xs text-[#9CA3AF] hover:text-white transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
         >
           <span>
-            Sources ({uniquePdfCount} PDF{uniquePdfCount === 1 ? "" : "s"} ·{" "}
+            Sources ({uniqueDocCount} file{uniqueDocCount === 1 ? "" : "s"} ·{" "}
             {sources.length} page{sources.length === 1 ? "" : "s"})
           </span>
           {expanded ? (
@@ -217,12 +277,12 @@ function SourcesCollapseBar({
             return (
               <div
                 key={`${cit.source_id}-${cit.doc_id}-${cit.page_number}`}
-                className="inline-flex items-center overflow-hidden rounded-full border border-[#34363E] bg-[#222328] text-xs text-[#C8CCD4] hover:border-[#60A5FA] transition-colors"
+                className="inline-flex items-center overflow-hidden rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] text-xs text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] transition-colors"
               >
                 <button
                   type="button"
                   onClick={() => onOpenCitation(cit)}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 hover:text-white transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
                   title={cit.section_heading}
                 >
                   <FileText className="h-3 w-3 shrink-0 opacity-75" />
@@ -234,10 +294,10 @@ function SourcesCollapseBar({
                   type="button"
                   onClick={() => onToggleBookmark(cit, prevUserMsg)}
                   title={isSaved ? "Remove saved citation" : "Save citation"}
-                  className="border-l border-[#34363E] px-1.5 py-0.5 hover:text-white transition-colors cursor-pointer"
+                  className="border-l border-[var(--border-pill)] px-1.5 py-0.5 hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
                 >
                   {isSaved ? (
-                    <BookmarkCheck className="h-3 w-3 text-[#60A5FA]" />
+                    <BookmarkCheck className="h-3 w-3 text-[var(--accent-blue)]" />
                   ) : (
                     <Bookmark className="h-3 w-3" />
                   )}
@@ -269,6 +329,13 @@ export function ChatWorkspace({
   isPdfPanelOpen,
   onTogglePdfPanel,
   onQuickUploadFiles,
+  onSummarizeActiveDocs,
+  onQuizActiveDocs,
+  onExportPdf,
+  onExportMarkdown,
+  onExportAnki,
+  onCreateShareLink,
+  uploadJobs,
   attachedDocs,
   onOpenAttachedDoc,
   onRemoveAttachedDoc,
@@ -280,11 +347,29 @@ export function ChatWorkspace({
   toast,
 }: ChatWorkspaceProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
+  const shareMenuRef = useRef<HTMLDivElement>(null);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [sharingLink, setSharingLink] = useState(false);
+
   const lastMessageContent = messages[messages.length - 1]?.content;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, lastMessageContent]);
+
+  useEffect(() => {
+    if (!shareOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (
+        shareMenuRef.current &&
+        !shareMenuRef.current.contains(e.target as Node)
+      ) {
+        setShareOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onOutside);
+    return () => document.removeEventListener("mousedown", onOutside);
+  }, [shareOpen]);
 
   const savedKeySet = useMemo(() => {
     const set = new Set<string>();
@@ -294,7 +379,24 @@ export function ChatWorkspace({
     return set;
   }, [savedCitations]);
 
+  const activeJobs = useMemo(
+    () =>
+      uploadJobs.filter(
+        (j) =>
+          j.status === "queued" ||
+          j.status === "parsing" ||
+          j.status === "chunking" ||
+          j.status === "indexing"
+      ),
+    [uploadJobs]
+  );
+
   const isEmpty = messages.length === 0;
+  const hasActiveDocs =
+    attachedDocs.length > 0 ||
+    (activeSubject
+      ? documents.some((d) => d.subject === activeSubject)
+      : documents.length > 0);
 
   return (
     <main className="relative flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
@@ -311,24 +413,138 @@ export function ChatWorkspace({
               <PanelLeftOpen className="h-4 w-4" />
             </button>
           )}
+
+          {/* Top-Left Share & Export PDF Button */}
+          <div className="relative" ref={shareMenuRef}>
+            <button
+              type="button"
+              disabled={messages.length === 0}
+              onClick={() => setShareOpen((prev) => !prev)}
+              title="Share & Export Conversation"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-muted)] hover:border-[var(--accent-blue)]/50 hover:text-[var(--text-primary)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <Share2 className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
+              <span className="hidden sm:inline">Share &amp; Export</span>
+              <ChevronDown className="h-3 w-3" />
+            </button>
+
+            {shareOpen && (
+              <div
+                className="absolute left-0 top-9 z-40 w-56 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5"
+                style={{ boxShadow: "var(--shadow-popover)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShareOpen(false);
+                    onExportPdf();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+                >
+                  <Printer className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
+                  <span>Export Printable PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShareOpen(false);
+                    onExportMarkdown();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+                >
+                  <FileDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>Export Markdown (.md)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShareOpen(false);
+                    onExportAnki();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--accent-coral)]" />
+                  <span>Export Anki Deck (.tsv)</span>
+                </button>
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                <button
+                  type="button"
+                  disabled={sharingLink}
+                  onClick={async () => {
+                    setSharingLink(true);
+                    try {
+                      await onCreateShareLink();
+                    } finally {
+                      setSharingLink(false);
+                      setShareOpen(false);
+                    }
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <Link2 className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
+                  <span>
+                    {sharingLink
+                      ? "Creating share link..."
+                      : "Copy Read-Only Link"}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+
           {activeSubject && (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-xs text-[var(--text-muted)]">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#3B82F6]" />
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
               <span>Subject: {activeSubject}</span>
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-2">
+          {activeJobs.length > 0 && (
+            <span
+              className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium"
+              style={{
+                backgroundColor: "var(--badge-info-bg)",
+                borderColor: "var(--badge-info-border)",
+                color: "var(--badge-info-text)",
+              }}
+            >
+              <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                <span className="thinking-dot h-1.5 w-1.5 rounded-full bg-current" />
+                <span className="thinking-dot thinking-dot-delay-1 h-1.5 w-1.5 rounded-full bg-current" />
+                <span className="thinking-dot thinking-dot-delay-2 h-1.5 w-1.5 rounded-full bg-current" />
+              </span>
+              <span className="max-w-[200px] truncate">
+                {activeJobs.length === 1
+                  ? `${activeJobs[0].file_name} · ${activeJobs[0].progress}%`
+                  : `Indexing ${activeJobs.length} files…`}
+              </span>
+            </span>
+          )}
+
           {toast && (
             <span
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium shadow-sm ${
+              className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium shadow-sm"
+              style={
                 toast.variant === "success"
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  ? {
+                      backgroundColor: "var(--badge-success-bg)",
+                      borderColor: "var(--badge-success-border)",
+                      color: "var(--badge-success-text)",
+                    }
                   : toast.variant === "error"
-                    ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
-                    : "border-[#3B82F6]/40 bg-[#3B82F6]/15 text-[#93C5FD]"
-              }`}
+                    ? {
+                        backgroundColor: "var(--badge-error-bg)",
+                        borderColor: "var(--badge-error-border)",
+                        color: "var(--badge-error-text)",
+                      }
+                    : {
+                        backgroundColor: "var(--badge-info-bg)",
+                        borderColor: "var(--badge-info-border)",
+                        color: "var(--badge-info-text)",
+                      }
+              }
             >
               {toast.variant === "success" && (
                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -336,26 +552,27 @@ export function ChatWorkspace({
               <span>{toast.message}</span>
             </span>
           )}
+
           <button
             type="button"
             onClick={onTogglePdfPanel}
             className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
               isPdfPanelOpen
-                ? "border-[#3B82F6]/50 bg-[#3B82F6]/15 text-[#3B82F6]"
+                ? "border-[var(--accent-blue)]/50 bg-[var(--accent-blue)]/15 text-[var(--accent-blue)]"
                 : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
           >
             <FileText className="h-3.5 w-3.5" />
-            <span>PDF Viewer</span>
+            <span>Doc Viewer</span>
           </button>
         </div>
       </header>
 
       {isEmpty ? (
-        /* Empty State with subtle radial navy-indigo ambient glow behind composer */
+        /* Empty State with subtle radial ambient glow behind composer */
         <div className="ambient-empty-glow flex flex-1 flex-col items-center justify-center px-4 pb-16">
           <div className="w-full max-w-[740px] text-center mb-7">
-            <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[#3B82F6]">
+            <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-blue)]">
               <Sparkles className="h-5 w-5" />
             </div>
             <h1 className="font-serif-display text-3xl sm:text-4xl font-normal tracking-tight text-[var(--text-primary)]">
@@ -374,9 +591,10 @@ export function ChatWorkspace({
             onSelectSubject={onSelectSubject}
             preferences={preferences}
             onUpdatePreferences={onUpdatePreferences}
-            isPdfPanelOpen={isPdfPanelOpen}
-            onTogglePdfPanel={onTogglePdfPanel}
             onQuickUploadFiles={onQuickUploadFiles}
+            onSummarizeActiveDocs={onSummarizeActiveDocs}
+            onQuizActiveDocs={onQuizActiveDocs}
+            hasActiveDocs={hasActiveDocs}
             attachedDocs={attachedDocs}
             onOpenAttachedDoc={onOpenAttachedDoc}
             onRemoveAttachedDoc={onRemoveAttachedDoc}
@@ -387,10 +605,12 @@ export function ChatWorkspace({
             <button
               type="button"
               onClick={onOpenLibrary}
-              className="mt-6 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-4 py-1.5 text-xs text-[var(--text-muted)] hover:border-[#3B82F6]/50 hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              className="mt-6 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-4 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--accent-blue)]/50 hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
-              <FolderOpen className="h-3.5 w-3.5 text-[#3B82F6]" />
-              <span>Upload your study PDFs in PDF Library to get started</span>
+              <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
+              <span>
+                Drop PDF, PPTX, DOCX, TXT, or Image files anywhere to start
+              </span>
             </button>
           )}
         </div>
@@ -438,7 +658,14 @@ export function ChatWorkspace({
                       )}
 
                     {msg.error ? (
-                      <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
+                      <div
+                        className="rounded-2xl border px-4 py-3 text-sm"
+                        style={{
+                          backgroundColor: "var(--badge-error-bg)",
+                          borderColor: "var(--badge-error-border)",
+                          color: "var(--badge-error-text)",
+                        }}
+                      >
                         {msg.error}
                       </div>
                     ) : msg.content ? (
@@ -449,10 +676,9 @@ export function ChatWorkspace({
                         onCitationClick={onOpenCitation}
                       />
                     ) : (
-                      <div className="flex items-center gap-2 text-sm text-[var(--text-muted)]">
-                        <Loader2 className="h-4 w-4 animate-spin text-[#3B82F6]" />
-                        <span>Searching & verifying PDF sources…</span>
-                      </div>
+                      <ThinkingDotPulse
+                        label={getLiveThinkingLabel(msg.traces)}
+                      />
                     )}
 
                     {/* Collapsed-by-default Sources Toggle & Make Flashcards */}
@@ -470,16 +696,18 @@ export function ChatWorkspace({
                               onToggleBookmark={onToggleBookmark}
                             />
                           ) : (
-                            <span />
+                            <span className="font-mono-code text-[11px] lowercase text-[var(--text-muted)]">
+                              {msg.model || ""}
+                            </span>
                           )}
                           <button
                             type="button"
                             onClick={() =>
                               onMakeFlashcards(prevUserMsg, msg.citations)
                             }
-                            className="inline-flex items-center gap-1.5 rounded-full border border-[#34363E] bg-[#222328] px-2.5 py-1 text-xs font-medium text-[#C8CCD4] hover:border-[#60A5FA] hover:text-white transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2.5 py-1 text-xs font-medium text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
                           >
-                            <Layers className="h-3.5 w-3.5 text-[#60A5FA]" />
+                            <Layers className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
                             <span>Make Flashcards</span>
                           </button>
                         </div>
@@ -504,9 +732,10 @@ export function ChatWorkspace({
               onSelectSubject={onSelectSubject}
               preferences={preferences}
               onUpdatePreferences={onUpdatePreferences}
-              isPdfPanelOpen={isPdfPanelOpen}
-              onTogglePdfPanel={onTogglePdfPanel}
               onQuickUploadFiles={onQuickUploadFiles}
+              onSummarizeActiveDocs={onSummarizeActiveDocs}
+              onQuizActiveDocs={onQuizActiveDocs}
+              hasActiveDocs={hasActiveDocs}
               attachedDocs={attachedDocs}
               onOpenAttachedDoc={onOpenAttachedDoc}
               onRemoveAttachedDoc={onRemoveAttachedDoc}

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Bookmark,
@@ -15,7 +15,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { searchTest } from "@/lib/api";
+import { ACCEPTED_UPLOAD_EXTENSIONS, searchTest } from "@/lib/api";
 import type { WorkspaceModalKind } from "@/components/Sidebar";
 import type {
   ActivePdfTarget,
@@ -31,6 +31,7 @@ interface WorkspaceModalsProps {
   onClose: () => void;
   documents: DocumentItem[];
   subjects: string[];
+  activeSubject: string | null;
   onUploadFiles: (files: FileList, subject: string) => Promise<void>;
   onDeleteDocument: (docId: string) => Promise<void>;
   onOpenPdfTarget: (target: ActivePdfTarget) => void;
@@ -47,6 +48,7 @@ export function WorkspaceModals({
   onClose,
   documents,
   subjects,
+  activeSubject,
   onUploadFiles,
   onDeleteDocument,
   onOpenPdfTarget,
@@ -64,7 +66,7 @@ export function WorkspaceModals({
       <div className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
           <h2 className="font-serif-display text-xl font-normal text-[var(--text-primary)]">
-            {activeModal === "library" && "PDF Library"}
+            {activeModal === "library" && "Document Library"}
             {activeModal === "inspector" && "Hybrid Search Inspector"}
             {activeModal === "citations" && "Saved Citations"}
             {activeModal === "customize" && "Customize & Provider Health"}
@@ -83,6 +85,7 @@ export function WorkspaceModals({
             <PdfLibraryView
               documents={documents}
               subjects={subjects}
+              activeSubject={activeSubject}
               onUploadFiles={onUploadFiles}
               onDeleteDocument={onDeleteDocument}
               onOpenPdf={(doc) => {
@@ -148,22 +151,32 @@ export function WorkspaceModals({
 function PdfLibraryView({
   documents,
   subjects,
+  activeSubject,
   onUploadFiles,
   onDeleteDocument,
   onOpenPdf,
 }: {
   documents: DocumentItem[];
   subjects: string[];
+  activeSubject: string | null;
   onUploadFiles: (files: FileList, subject: string) => Promise<void>;
   onDeleteDocument: (docId: string) => Promise<void>;
   onOpenPdf: (doc: DocumentItem) => void;
 }) {
-  const [subject, setSubject] = useState(subjects[0] || "General");
+  const [subject, setSubject] = useState(
+    activeSubject || subjects[0] || "General"
+  );
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [uploadCount, setUploadCount] = useState(0);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeSubject) {
+      setSubject(activeSubject);
+    }
+  }, [activeSubject]);
 
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -171,7 +184,11 @@ function PdfLibraryView({
     setUploadCount(files.length);
     setBusy(true);
     try {
-      await onUploadFiles(files, subject.trim() || "General");
+      const targetSubject =
+        (activeSubject && activeSubject.trim()) ||
+        subject.trim() ||
+        "General";
+      await onUploadFiles(files, targetSubject);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Upload failed");
     } finally {
@@ -185,14 +202,14 @@ function PdfLibraryView({
       <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
         <div className="flex-1">
           <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-            Subject Tag
+            Subject Folder
           </label>
           <input
             type="text"
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
-            placeholder="e.g. TOC, Unix, SCPM"
-            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[#3B82F6] focus:outline-none"
+            placeholder="e.g. SEPM, TOC, Unix"
+            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-blue)] focus:outline-none"
           />
         </div>
       </div>
@@ -211,34 +228,41 @@ function PdfLibraryView({
         }}
         className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-7 text-center transition-colors cursor-pointer ${
           dragging
-            ? "border-[#3B82F6] bg-[#3B82F6]/10"
-            : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 hover:border-[#3B82F6]/60"
+            ? "border-[var(--accent-blue)] bg-[var(--accent-blue)]/10"
+            : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 hover:border-[var(--accent-blue)]/60"
         }`}
       >
         <input
           type="file"
-          accept=".pdf,application/pdf"
+          accept={ACCEPTED_UPLOAD_EXTENSIONS}
           multiple
           className="hidden"
           onChange={(e) => void handleFiles(e.target.files)}
         />
         {busy ? (
-          <Loader2 className="h-7 w-7 animate-spin text-[#3B82F6] mb-2" />
+          <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-blue)] mb-2" />
         ) : (
-          <FolderUp className="h-7 w-7 text-[#3B82F6] mb-2" />
+          <FolderUp className="h-7 w-7 text-[var(--accent-blue)] mb-2" />
         )}
         <p className="text-sm font-medium text-[var(--text-primary)]">
           {busy
-            ? `Uploading ${uploadCount > 1 ? `${uploadCount} PDFs` : "PDF"}…`
-            : "Drop PDFs here or click to browse"}
+            ? `Queueing ${uploadCount > 1 ? `${uploadCount} files` : "file"}…`
+            : "Drop PDF, PPTX, DOCX, TXT, MD, or Images here"}
         </p>
         <p className="mt-1 text-xs text-[var(--text-muted)]">
-          Multi-PDF ingestion with page-pinned parent-child chunking and Qdrant + BM25 indexing
+          Background multi-format ingestion (up to 100 MB / 250 pages) with Qdrant + BM25 indexing
         </p>
       </label>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+        <div
+          className="rounded-xl border px-3.5 py-2.5 text-xs"
+          style={{
+            backgroundColor: "var(--badge-error-bg)",
+            borderColor: "var(--badge-error-border)",
+            color: "var(--badge-error-text)",
+          }}
+        >
           {error}
         </div>
       )}
@@ -250,7 +274,7 @@ function PdfLibraryView({
         </h3>
         {documents.length === 0 ? (
           <p className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 p-5 text-center text-xs text-[var(--text-muted)]">
-            No PDFs uploaded yet.
+            No documents uploaded yet.
           </p>
         ) : (
           <div className="space-y-2">
@@ -261,20 +285,20 @@ function PdfLibraryView({
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <FileText className="h-4 w-4 shrink-0 text-[#D97757]" />
+                    <FileText className="h-4 w-4 shrink-0 text-[var(--accent-coral)]" />
                     <span className="truncate text-sm font-medium text-[var(--text-primary)]">
                       {doc.file_name}
                     </span>
-                    <span className="rounded-full bg-[#3B82F6]/15 px-2 py-0.5 text-[11px] font-medium text-[#3B82F6]">
+                    <span className="rounded-full bg-[var(--accent-blue)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--accent-blue)]">
                       {doc.subject}
                     </span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-[var(--text-muted)]">
                     <span>{doc.page_count} pages</span>
                     {doc.scanned_pages.length > 0 && (
-                      <span className="inline-flex items-center gap-1 text-amber-400">
+                      <span className="inline-flex items-center gap-1 text-amber-500">
                         <AlertTriangle className="h-3 w-3" />
-                        Scanned pages: {doc.scanned_pages.join(", ")}
+                        OCR pages: {doc.scanned_pages.join(", ")}
                       </span>
                     )}
                   </div>
@@ -412,7 +436,14 @@ function SearchInspectorView({
       </form>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+        <div
+          className="rounded-xl border px-3.5 py-2.5 text-xs"
+          style={{
+            backgroundColor: "var(--badge-error-bg)",
+            borderColor: "var(--badge-error-border)",
+            color: "var(--badge-error-text)",
+          }}
+        >
           {error}
         </div>
       )}
@@ -437,7 +468,7 @@ function SearchInspectorView({
                 <button
                   type="button"
                   onClick={() => onOpenHit(hit)}
-                  className="inline-flex items-center gap-1 rounded-full border border-[#34363E] bg-[#222328] px-2 py-0.5 text-xs font-medium text-[#C8CCD4] hover:border-[#60A5FA] hover:text-white transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2 py-0.5 text-xs font-medium text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
                 >
                   <FileText className="h-3 w-3 opacity-75" />
                   <span>
@@ -504,7 +535,7 @@ function SavedCitationsView({
             <button
               type="button"
               onClick={() => onOpen(cit)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#34363E] bg-[#222328] px-2 py-0.5 text-xs font-medium text-[#C8CCD4] hover:border-[#60A5FA] hover:text-white transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2 py-0.5 text-xs font-medium text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
             >
               <FileText className="h-3 w-3 opacity-75" />
               <span>

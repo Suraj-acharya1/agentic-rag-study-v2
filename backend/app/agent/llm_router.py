@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Literal, Optional, Sequence
 
@@ -92,6 +93,26 @@ class ProviderHTTPError(RuntimeError):
 
 def _is_configured_key(value: Optional[str]) -> bool:
     return bool(value and value.strip() and value.strip() not in _PLACEHOLDER_KEYS)
+
+
+_SECRET_QUERY_RE = re.compile(r"([?&](?:key|api_key|token|access_token)=)[^&\s'\"]+", re.IGNORECASE)
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_AI_KEY_RE = re.compile(r"\b(AIza[0-9A-Za-z\-_]{20,}|gsk_[0-9A-Za-z]{20,})\b")
+
+
+def sanitize_error_message(
+    raw: Any,
+    secrets: Sequence[Optional[str]] = (),
+) -> str:
+    """Redact API keys, query parameters (?key=...), and Bearer tokens from error strings."""
+    text = str(raw or "")
+    text = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", text)
+    text = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    text = _AI_KEY_RE.sub("[REDACTED]", text)
+    for secret in secrets:
+        if secret and len(secret.strip()) >= 6:
+            text = text.replace(secret.strip(), "[REDACTED]")
+    return text
 
 
 def _is_fallback_error(exc: Exception) -> bool:
@@ -359,13 +380,16 @@ class LLMRouter:
                         provider=target.provider,
                     )
             except Exception as exc:
-                errors.append(f"{target.display_name}: {exc}")
+                safe_err = sanitize_error_message(
+                    exc, secrets=(self.groq_api_key, self.gemini_api_key)
+                )
+                errors.append(f"{target.display_name}: {safe_err}")
                 if _is_fallback_error(exc):
                     logger.warning(
-                        "LLM fallback triggered on %s: %s", target.display_name, exc
+                        "LLM fallback triggered on %s: %s", target.display_name, safe_err
                     )
                     continue
-                raise
+                raise RuntimeError(safe_err) from exc
 
         raise LLMRouterError(
             f"All providers failed for tier='{tier}', mode='{mode or self.default_mode}': "
@@ -482,15 +506,18 @@ class LLMRouter:
                     raise RuntimeError(f"Empty stream returned by {target.display_name}")
                 return
             except Exception as exc:
-                errors.append(f"{target.display_name}: {exc}")
+                safe_err = sanitize_error_message(
+                    exc, secrets=(self.groq_api_key, self.gemini_api_key)
+                )
+                errors.append(f"{target.display_name}: {safe_err}")
                 if not emitted_any and _is_fallback_error(exc):
                     logger.warning(
                         "LLM stream fallback triggered on %s: %s",
                         target.display_name,
-                        exc,
+                        safe_err,
                     )
                     continue
-                raise
+                raise RuntimeError(safe_err) from exc
 
         raise LLMRouterError(
             f"All streaming providers failed for tier='{tier}', mode='{mode or self.default_mode}': "

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol, Sequence
@@ -20,6 +22,7 @@ from qdrant_client.models import (
 )
 from rank_bm25 import BM25Okapi
 
+from app.agent.llm_router import sanitize_error_message
 from app.db.sqlite_store import ChildChunkRecord, SQLiteStore
 
 logger = logging.getLogger(__name__)
@@ -254,6 +257,9 @@ class GeminiAPIEmbedder:
         output_dimensionality: int = 768,
         batch_size: int = 100,
         timeout: float = 60.0,
+        max_retries: int = 5,
+        base_backoff_seconds: float = 1.0,
+        batch_delay_seconds: float = 0.35,
     ) -> None:
         clean_key = (api_key or "").strip()
         if not clean_key:
@@ -271,6 +277,108 @@ class GeminiAPIEmbedder:
         self.output_dimensionality = output_dimensionality
         self.batch_size = min(max(1, batch_size), 100)
         self.timeout = timeout
+        self.max_retries = max(0, max_retries)
+        self.base_backoff_seconds = max(0.05, base_backoff_seconds)
+        self.batch_delay_seconds = max(0.0, batch_delay_seconds)
+
+    def _sanitize_error(self, raw: object) -> str:
+        return sanitize_error_message(raw, secrets=(self.api_key,))
+
+    @staticmethod
+    def _parse_retry_after(resp: object) -> Optional[float]:
+        headers = getattr(resp, "headers", None)
+        if not headers:
+            return None
+        val = headers.get("retry-after") or headers.get("Retry-After")
+        if val is None:
+            return None
+        try:
+            parsed = float(val)
+            return parsed if parsed >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _post_batch_with_retry(
+        self,
+        client: httpx.Client,
+        url: str,
+        payload: dict,
+    ) -> dict:
+        last_error_msg = "Gemini embedding request failed."
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = client.post(url, json=payload)
+                status_code = getattr(resp, "status_code", 200)
+                if status_code in (429, 500, 502, 503, 504):
+                    body_preview = ""
+                    try:
+                        body_preview = str(getattr(resp, "text", "") or "")[:200]
+                    except Exception:
+                        body_preview = ""
+                    last_error_msg = self._sanitize_error(
+                        f"Gemini embeddings HTTP {status_code}: {body_preview}".strip()
+                    )
+                    if attempt < self.max_retries:
+                        retry_after = self._parse_retry_after(resp)
+                        delay = (
+                            retry_after
+                            if retry_after is not None
+                            else self.base_backoff_seconds * (2**attempt)
+                            + random.uniform(0.0, 0.25)
+                        )
+                        logger.warning(
+                            "Gemini embedding transient HTTP %s (attempt %d/%d); retrying in %.2fs",
+                            status_code,
+                            attempt + 1,
+                            self.max_retries + 1,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise RuntimeError(last_error_msg)
+
+                if status_code >= 400:
+                    body_preview = str(getattr(resp, "text", "") or "")[:200]
+                    raise RuntimeError(
+                        self._sanitize_error(
+                            f"Gemini embeddings HTTP {status_code}: {body_preview}".strip()
+                        )
+                    )
+
+                if not hasattr(resp, "status_code"):
+                    resp.raise_for_status()
+                return resp.json()
+            except RuntimeError:
+                raise
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 500
+                last_error_msg = self._sanitize_error(
+                    f"Gemini embeddings HTTP {status_code}"
+                )
+                if status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    delay = self.base_backoff_seconds * (2**attempt) + random.uniform(
+                        0.0, 0.25
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(last_error_msg) from None
+            except httpx.TransportError as exc:
+                last_error_msg = self._sanitize_error(
+                    f"Gemini embeddings network error: {exc}"
+                )
+                if attempt < self.max_retries:
+                    delay = self.base_backoff_seconds * (2**attempt) + random.uniform(
+                        0.0, 0.25
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(last_error_msg) from None
+            except Exception as exc:
+                raise RuntimeError(
+                    self._sanitize_error(f"Gemini embeddings failed: {exc}")
+                ) from None
+
+        raise RuntimeError(last_error_msg)
 
     def _batch_embed(
         self,
@@ -285,7 +393,9 @@ class GeminiAPIEmbedder:
         )
         all_vectors: list[list[float]] = []
         with httpx.Client(timeout=self.timeout) as client:
-            for start in range(0, len(texts), self.batch_size):
+            for batch_idx, start in enumerate(range(0, len(texts), self.batch_size)):
+                if batch_idx > 0 and self.batch_delay_seconds > 0:
+                    time.sleep(self.batch_delay_seconds)
                 chunk = texts[start : start + self.batch_size]
                 payload = {
                     "requests": [
@@ -298,9 +408,7 @@ class GeminiAPIEmbedder:
                         for text in chunk
                     ]
                 }
-                resp = client.post(url, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
+                data = self._post_batch_with_retry(client, url, payload)
                 embeddings = data.get("embeddings", [])
                 if len(embeddings) != len(chunk):
                     raise RuntimeError(
@@ -323,6 +431,8 @@ def create_embedding_provider(
     ollama_host: str = "http://localhost:11434",
     embedding_provider: str = "local",
     gemini_api_key: Optional[str] = None,
+    max_retries: int = 5,
+    batch_delay_seconds: float = 0.35,
 ) -> EmbeddingProvider:
     """Select an embedding provider based on EMBEDDING_PROVIDER and EMBEDDING_MODEL."""
     normalized_provider = (embedding_provider or "local").strip().lower()
@@ -342,6 +452,8 @@ def create_embedding_provider(
         return GeminiAPIEmbedder(
             api_key=gemini_api_key,
             model_name=model_id,
+            max_retries=max_retries,
+            batch_delay_seconds=batch_delay_seconds,
         )
     if normalized_provider != "local":
         raise ValueError(
