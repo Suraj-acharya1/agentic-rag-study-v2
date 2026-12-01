@@ -1,0 +1,171 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #0e0e10;
+  --bg-sidebar: #161618;
+  --bg-surface: #1e1e22;
+  --bg-surface-hover: #27272c;
+  --text-primary: #f4f4f5;
+  --text-muted: #9ca3af;
+  --border-subtle: #2a2a2e;
+  --accent-blue: #3b82f6;
+  --accent-coral: #d97757;
+  --ambient-glow: radial-gradient(
+    ellipse 680px 320px at 50% 42%,
+    rgba(59, 130, 246, 0.13) 0%,
+    rgba(67, 56, 202, 0.08) 42%,
+    rgba(14, 14, 16, 0) 78%
+  );
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg-canvas: #f8f9fb;
+  --bg-sidebar: #f1f2f6;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #eceef3;
+  --text-primary: #111827;
+  --text-muted: #6b7280;
+  --border-subtle: #e2e4ea;
+  --accent-blue: #2563eb;
+  --accent-coral: #c85a38;
+  --ambient-glow: radial-gradient(
+    ellipse 680px 320px at 50% 42%,
+    rgba(37, 99, 235, 0.08) 0%,
+    rgba(99, 102, 241, 0.04) 45%,
+    rgba(248, 249, 251, 0) 78%
+  );
+  color-scheme: light;
+}
+
+html,
+body {
+  height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}
+
+.font-serif-display {
+  font-family: var(--font-newsreader), Georgia, serif;
+}
+
+.font-mono-code {
+  font-family: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+.ambient-empty-glow {
+  background-image: var(--ambient-glow);
+}
+
+/* Long-form answer typography */
+.rag-prose {
+  font-family: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  font-size: 16px;
+  line-height: 1.62;
+  color: var(--text-primary);
+  max-width: 68ch;
+}
+
+.rag-prose h1,
+.rag-prose h2,
+.rag-prose h3,
+.rag-prose h4 {
+  font-family: var(--font-newsreader), Georgia, serif;
+  font-weight: 400;
+  line-height: 1.28;
+  margin-top: 1.35em;
+  margin-bottom: 0.5em;
+  color: var(--text-primary);
+}
+
+.rag-prose h1 {
+  font-size: 1.65rem;
+}
+
+.rag-prose h2 {
+  font-size: 1.35rem;
+}
+
+.rag-prose h3 {
+  font-size: 1.15rem;
+}
+
+.rag-prose p {
+  margin-top: 0.65em;
+  margin-bottom: 0.65em;
+}
+
+.rag-prose ul,
+.rag-prose ol {
+  margin: 0.65em 0;
+  padding-left: 1.45em;
+}
+
+.rag-prose ul {
+  list-style-type: disc;
+}
+
+.rag-prose ol {
+  list-style-type: decimal;
+}
+
+.rag-prose li {
+  margin: 0.25em 0;
+}
+
+.rag-prose blockquote {
+  border-left: 2px solid var(--accent-blue);
+  padding-left: 0.9rem;
+  color: var(--text-muted);
+  margin: 0.85em 0;
+}
+
+.rag-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1em 0;
+  font-size: 0.92rem;
+}
+
+.rag-prose th,
+.rag-prose td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.45rem 0.7rem;
+  text-align: left;
+}
+
+.rag-prose th {
+  background: var(--bg-surface);
+  font-weight: 500;
+}
+
+.rag-prose code:not(pre code) {
+  font-family: var(--font-jetbrains-mono), monospace;
+  font-size: 13.5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 0.12rem 0.35rem;
+}
+
+.rag-prose .katex-display {
+  overflow-x: auto;
+  padding: 0.5rem 0;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 9999px;
+}

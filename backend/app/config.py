@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = BACKEND_DIR.parent
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables and .env files."""
+
+    model_config = SettingsConfigDict(
+        env_file=(str(REPO_ROOT / ".env"), str(BACKEND_DIR / ".env")),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    groq_api_key: Optional[str] = None
+    gemini_api_key: Optional[str] = None
+    ollama_host: str = "http://localhost:11434"
+    embedding_provider: str = "local"  # local | gemini
+    embedding_model: str = "BAAI/bge-m3"
+
+    data_dir: Path = BACKEND_DIR / "data"
+    qdrant_mode: str = "local"  # local | cloud
+    qdrant_path: Optional[Path] = None
+    qdrant_url: Optional[str] = None
+    qdrant_api_key: Optional[str] = None
+    sqlite_path: Optional[Path] = None
+    pdf_storage_dir: Optional[Path] = None
+
+    qdrant_collection: str = "rag_child_chunks"
+    parent_chunk_tokens: int = 1100
+    child_chunk_tokens: int = 350
+    child_chunk_overlap: int = 50
+    rrf_k: int = 60
+    max_pdf_pages: int = 250
+    fast_pdf_extract_threshold: int = 60
+
+    llm_mode: str = "auto"  # auto | cloud | offline
+    fast_groq_models: str = "openai/gpt-oss-20b"
+    fast_gemini_models: str = "gemini-3.5-flash-lite,gemini-3.8-flash"
+    smart_groq_models: str = "openai/gpt-oss-120b"
+    smart_gemini_models: str = "gemini-3.8-flash,gemini-3.5-flash-lite"
+    ollama_model: str = "qwen3:8b"
+    enable_reranker: bool = True
+    enable_startup_warmup: bool = True
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    reranker_candidate_k: int = 15
+    reranker_top_k: int = 8
+    fast_full_doc_max_pages: int = 20
+    fast_full_doc_max_chars: int = 48000
+    max_crag_retries: int = 2
+    allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+
+    @property
+    def parsed_allowed_origins(self) -> list[str]:
+        origins = [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+        return origins or ["http://localhost:3000"]
+
+    @property
+    def resolved_data_dir(self) -> Path:
+        path = Path(self.data_dir)
+        if not path.is_absolute():
+            path = BACKEND_DIR / path
+        return path
+
+    @property
+    def resolved_qdrant_path(self) -> Path:
+        if self.qdrant_path is not None:
+            path = Path(self.qdrant_path)
+            return path if path.is_absolute() else BACKEND_DIR / path
+        return self.resolved_data_dir / "qdrant"
+
+    @property
+    def resolved_sqlite_path(self) -> Path:
+        if self.sqlite_path is not None:
+            path = Path(self.sqlite_path)
+            return path if path.is_absolute() else BACKEND_DIR / path
+        return self.resolved_data_dir / "metadata.db"
+
+    @property
+    def resolved_pdf_storage_dir(self) -> Path:
+        if self.pdf_storage_dir is not None:
+            path = Path(self.pdf_storage_dir)
+            return path if path.is_absolute() else BACKEND_DIR / path
+        return self.resolved_data_dir / "pdfs"
+
+    def ensure_directories(self) -> None:
+        self.resolved_data_dir.mkdir(parents=True, exist_ok=True)
+        if self.qdrant_mode.strip().lower() != "cloud":
+            self.resolved_qdrant_path.mkdir(parents=True, exist_ok=True)
+        self.resolved_sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        self.resolved_pdf_storage_dir.mkdir(parents=True, exist_ok=True)
