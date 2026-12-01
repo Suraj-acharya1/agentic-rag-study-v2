@@ -5,7 +5,10 @@ import { FileText, FolderUp, Image as ImageIcon, Loader2, X } from "lucide-react
 import { Sidebar, type WorkspaceModalKind } from "@/components/Sidebar";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
 import { DashboardView } from "@/components/DashboardView";
-import { FlashcardsView } from "@/components/FlashcardsView";
+import {
+  FlashcardsView,
+  type FlashcardStudioTab,
+} from "@/components/FlashcardsView";
 import { LoginView } from "@/components/LoginView";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { PdfArtifactPanel } from "@/components/PdfArtifactPanel";
@@ -144,6 +147,7 @@ export default function HomePage() {
   const [flashcardTopic, setFlashcardTopic] = useState<string>("");
   const [flashcardCount, setFlashcardCount] = useState<number>(8);
   const [flashcardDocIds, setFlashcardDocIds] = useState<string[]>([]);
+  const [studioTab, setStudioTab] = useState<FlashcardStudioTab>("flashcards");
   const [toast, setToast] = useState<ToastNotification | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -1254,6 +1258,7 @@ export default function HomePage() {
     setFlashcardSubject(derivedSubject);
     setFlashcardTopic(cleanTopic);
     setFlashcardDocIds(derivedDocIds);
+    setStudioTab("flashcards");
     setActiveView("flashcards");
 
     void runGenerateFlashcards({
@@ -1372,10 +1377,15 @@ export default function HomePage() {
             }}
             onUploadFiles={handleUploadFiles}
             onSummarizeSubject={(subj) => handleSummarizeActiveDocs(subj)}
-            onQuizSubject={(subj) => handleQuizActiveDocs(subj)}
-            onFlashcardsSubject={(subj, topic) =>
-              handleMakeFlashcards(topic, undefined, subj)
-            }
+            onQuizSubject={(subj) => {
+              setFlashcardSubject(subj);
+              setStudioTab("quiz");
+              setActiveView("flashcards");
+            }}
+            onFlashcardsSubject={(subj, topic) => {
+              setStudioTab("flashcards");
+              handleMakeFlashcards(topic, undefined, subj);
+            }}
           />
         ) : activeView === "flashcards" ? (
           <FlashcardsView
@@ -1392,6 +1402,11 @@ export default function HomePage() {
             selectedSubject={flashcardSubject}
             topicInput={flashcardTopic}
             cardCount={flashcardCount}
+            lowPower3D={preferences.lowPower3D}
+            llmMode={preferences.offlineMode ? "offline" : "auto"}
+            provider={preferences.offlineMode ? "ollama" : preferences.provider}
+            studioTab={studioTab}
+            onStudioTabChange={setStudioTab}
             onSelectedSubjectChange={(subj) => {
               setFlashcardSubject(subj);
               setFlashcardDocIds([]);
@@ -1405,6 +1420,9 @@ export default function HomePage() {
               setIsPdfPanelOpen(true);
             }}
             onRateCard={handleRateFlashcard}
+            onActivityUpdated={() =>
+              void fetchDashboard().then(setDashboard).catch(() => undefined)
+            }
           />
         ) : (
           <ChatWorkspace

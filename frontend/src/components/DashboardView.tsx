@@ -19,6 +19,7 @@ import {
   ThumbsUp,
 } from "lucide-react";
 import { getTimeAwareGreeting } from "@/components/LoginView";
+import { OrbAssistant } from "@/components/OrbAssistant";
 import { ACCEPTED_UPLOAD_EXTENSIONS } from "@/lib/api";
 import type { AuthUser, DashboardSummary } from "@/types/rag";
 
@@ -127,13 +128,16 @@ export function DashboardView({
             style={{ boxShadow: "var(--shadow-composer)" }}
           >
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0">
-                <h1 className="font-serif-display text-2xl sm:text-4xl font-normal tracking-tight text-[var(--text-primary)]">
-                  {greeting}
-                </h1>
-                <p className="mt-1.5 text-xs sm:text-sm text-[var(--text-muted)]">
-                  Pick up where you left off across your subject folders, flashcards, and grounded notes.
-                </p>
+              <div className="flex items-center gap-4 min-w-0">
+                <OrbAssistant state="idle" size={56} className="shrink-0" />
+                <div className="min-w-0">
+                  <h1 className="font-serif-display text-2xl sm:text-4xl font-normal tracking-tight text-[var(--text-primary)]">
+                    {greeting}
+                  </h1>
+                  <p className="mt-1.5 text-xs sm:text-sm text-[var(--text-muted)]">
+                    Pick up where you left off across your subject folders, flashcards, and grounded notes.
+                  </p>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">

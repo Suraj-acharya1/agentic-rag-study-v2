@@ -18,12 +18,13 @@ import {
   PanelLeftOpen,
   Printer,
   Share2,
-  Sparkles,
   ThumbsDown,
   ThumbsUp,
 } from "lucide-react";
+import { AgentPipelineGraph } from "@/components/AgentPipelineGraph";
 import { Composer } from "@/components/Composer";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
+import { OrbAssistant } from "@/components/OrbAssistant";
 import type {
   ChatMessage,
   CitationItem,
@@ -169,11 +170,19 @@ function formatTraceDetail(step: TraceStep): string {
 function ReasoningAccordion({
   traces,
   isStreaming,
+  lowPower3D,
 }: {
   traces: TraceStep[];
   isStreaming?: boolean;
+  lowPower3D?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(isStreaming));
+
+  useEffect(() => {
+    if (isStreaming) {
+      setOpen(true);
+    }
+  }, [isStreaming]);
 
   return (
     <div className="mb-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 overflow-hidden">
@@ -184,11 +193,7 @@ function ReasoningAccordion({
       >
         <span className="flex items-center gap-2 font-medium">
           {isStreaming ? (
-            <span className="inline-flex items-center gap-1" aria-hidden="true">
-              <span className="thinking-dot h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
-              <span className="thinking-dot thinking-dot-delay-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
-              <span className="thinking-dot thinking-dot-delay-2 h-1.5 w-1.5 rounded-full bg-[var(--accent-blue)]" />
-            </span>
+            <OrbAssistant state="thinking" size={20} lowPower={lowPower3D} />
           ) : (
             <BrainCircuit className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
           )}
@@ -206,21 +211,24 @@ function ReasoningAccordion({
       </button>
 
       {open && (
-        <div className="border-t border-[var(--border-subtle)] px-3.5 py-2.5 space-y-2">
-          {traces.map((step, idx) => (
-            <div
-              key={`${step.node}-${idx}`}
-              className="flex items-start justify-between gap-3 text-xs"
-            >
-              <span className="flex items-center gap-2 text-[var(--text-primary)]">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                <span>{NODE_LABELS[step.node] || step.node}</span>
-              </span>
-              <span className="text-right text-[var(--text-muted)]">
-                {formatTraceDetail(step)}
-              </span>
-            </div>
-          ))}
+        <div className="border-t border-[var(--border-subtle)] px-3.5 py-3 space-y-2.5">
+          <AgentPipelineGraph traces={traces} isStreaming={isStreaming} />
+          <div className="space-y-1.5">
+            {traces.map((step, idx) => (
+              <div
+                key={`${step.node}-${idx}`}
+                className="flex items-start justify-between gap-3 text-xs"
+              >
+                <span className="flex items-center gap-2 text-[var(--text-primary)]">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                  <span>{NODE_LABELS[step.node] || step.node}</span>
+                </span>
+                <span className="text-right text-[var(--text-muted)]">
+                  {formatTraceDetail(step)}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </div>
@@ -591,8 +599,12 @@ export function ChatWorkspace({
         /* Empty State with subtle radial ambient glow behind composer */
         <div className="ambient-empty-glow flex flex-1 flex-col items-center justify-center px-4 pb-16">
           <div className="w-full max-w-[740px] text-center mb-7">
-            <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-blue)]">
-              <Sparkles className="h-5 w-5" />
+            <div className="mx-auto mb-3 flex items-center justify-center">
+              <OrbAssistant
+                state={isStreaming ? "streaming" : "idle"}
+                size={72}
+                lowPower={preferences.lowPower3D}
+              />
             </div>
             <h1 className="font-serif-display text-3xl sm:text-4xl font-normal tracking-tight text-[var(--text-primary)]">
               Where should we start?
@@ -673,6 +685,7 @@ export function ChatWorkspace({
                         <ReasoningAccordion
                           traces={msg.traces}
                           isStreaming={msg.isStreaming}
+                          lowPower3D={preferences.lowPower3D}
                         />
                       )}
 
@@ -695,9 +708,16 @@ export function ChatWorkspace({
                         onCitationClick={onOpenCitation}
                       />
                     ) : (
-                      <ThinkingDotPulse
-                        label={getLiveThinkingLabel(msg.traces)}
-                      />
+                      <div className="inline-flex items-center gap-2.5">
+                        <OrbAssistant
+                          state="thinking"
+                          size={28}
+                          lowPower={preferences.lowPower3D}
+                        />
+                        <ThinkingDotPulse
+                          label={getLiveThinkingLabel(msg.traces)}
+                        />
+                      </div>
                     )}
 
                     {/* Collapsed-by-default Sources Toggle & Make Flashcards */}

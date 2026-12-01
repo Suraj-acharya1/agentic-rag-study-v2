@@ -50,7 +50,12 @@ def _patch_pydantic_py390_literal() -> None:
 
 _patch_pydantic_py390_literal()
 
-from app.agent.flashcards import DifficultyLevel, generate_flashcards_and_links
+from app.agent.flashcards import (
+    DifficultyLevel,
+    generate_flashcards_and_links,
+    generate_quiz,
+    grade_quiz,
+)
 from app.agent.graph import NOT_FOUND_MESSAGE, AgenticRAGGraph
 from app.auth import (
     SESSION_COOKIE_NAME,
@@ -310,14 +315,50 @@ class FlashcardsRequest(BaseModel):
     provider: Optional[ProviderPreference] = None
 
 
+class FlashcardQuickNotes(BaseModel):
+    bullets: List[str] = Field(default_factory=list)
+    key_formula_or_definition: str = ""
+
+
 class FlashcardItem(BaseModel):
     id: str
     front: str
     back: str
+    quick_notes: FlashcardQuickNotes = Field(default_factory=FlashcardQuickNotes)
     doc_id: str
     file_name: str
     page_number: int
     difficulty: DifficultyLevel
+
+
+class FlashcardReviewRequest(BaseModel):
+    card_id: str = Field(..., min_length=1, max_length=120)
+    rating: Literal["again", "good", "easy"]
+    subject: Optional[str] = None
+    topic: Optional[str] = None
+    front: Optional[str] = None
+
+
+class QuizGenerateRequest(BaseModel):
+    subject: Optional[str] = "all"
+    doc_ids: List[str] = Field(default_factory=list)
+    topic: Optional[str] = None
+    count: int = Field(default=7, ge=5, le=10)
+    mode: Optional[LLMMode] = None
+    provider: Optional[ProviderPreference] = None
+
+
+class QuizAnswerSubmission(BaseModel):
+    question_id: str = Field(..., min_length=1)
+    selected_option: Optional[int] = None
+    text_answer: Optional[str] = None
+
+
+class QuizGradeRequest(BaseModel):
+    quiz_id: str = Field(..., min_length=1)
+    answers: List[QuizAnswerSubmission] = Field(default_factory=list)
+    mode: Optional[LLMMode] = None
+    provider: Optional[ProviderPreference] = None
 
 
 class TopicLinkItem(BaseModel):
@@ -1044,6 +1085,25 @@ def create_app(
             for d in docs
         ]
 
+    @app.get("/chunks/galaxy")
+    async def get_galaxy_chunks(
+        subject: Optional[str] = Query(default=None),
+        doc_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=400, ge=10, le=1000),
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        chunks = store.list_galaxy_chunks(
+            user_id=user.user_id,
+            subject=subject,
+            doc_id=doc_id,
+            limit=limit,
+        )
+        return {
+            "total_chunks": len(chunks),
+            "chunks": chunks,
+        }
+
     @app.post("/search-test", response_model=SearchTestResponse)
     async def search_test(
         payload: SearchTestRequest,
@@ -1425,6 +1485,78 @@ def create_app(
     ) -> List[Dict[str, Any]]:
         store: SQLiteStore = app.state.store
         return store.list_flashcard_decks(user.user_id)
+
+    @app.post("/flashcards/review")
+    async def review_flashcard(
+        payload: FlashcardReviewRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        return store.schedule_flashcard_review(
+            user_id=user.user_id,
+            card_id=payload.card_id,
+            rating=payload.rating,
+            subject=payload.subject,
+            topic=payload.topic,
+            front=payload.front,
+        )
+
+    @app.get("/flashcards/reviews")
+    async def list_flashcard_reviews(
+        user: AuthUser = Depends(get_current_user),
+    ) -> List[Dict[str, Any]]:
+        store: SQLiteStore = app.state.store
+        return store.list_flashcard_reviews(user.user_id)
+
+    @app.post("/quiz/generate")
+    async def create_quiz(
+        payload: QuizGenerateRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        indexer: HybridIndexer = app.state.indexer
+        reranker: CrossEncoderReranker = app.state.reranker
+        router: LLMRouter = app.state.llm_router
+        cfg_state: Settings = app.state.settings
+
+        try:
+            return await generate_quiz(
+                sqlite_store=store,
+                indexer=indexer,
+                reranker=reranker,
+                llm_router=router,
+                subject=payload.subject,
+                doc_ids=payload.doc_ids,
+                topic=payload.topic,
+                count=payload.count,
+                mode=payload.mode,
+                provider=payload.provider,
+                fast_full_doc_max_pages=cfg_state.fast_full_doc_max_pages,
+                fast_full_doc_max_chars=cfg_state.fast_full_doc_max_chars,
+                user_id=user.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/quiz/grade")
+    async def submit_quiz_grade(
+        payload: QuizGradeRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        router: LLMRouter = app.state.llm_router
+        try:
+            return await grade_quiz(
+                sqlite_store=store,
+                llm_router=router,
+                user_id=user.user_id,
+                quiz_id=payload.quiz_id,
+                answers=[a.model_dump() for a in payload.answers],
+                mode=payload.mode,
+                provider=payload.provider,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/study-activity")
     async def record_study_activity(

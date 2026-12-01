@@ -9,12 +9,17 @@ import type {
   DashboardSummary,
   DocumentItem,
   DocumentPagesResponse,
+  FlashcardReviewSchedule,
   FlashcardsResponse,
+  GalaxyChunksResponse,
   HealthResponse,
   LLMMode,
   ProviderPreference,
+  QuizGenerateResponse,
+  QuizGradeResponse,
   SearchTestResponse,
   SharePayload,
+  SM2Rating,
   StudyMode,
   SubjectCountItem,
   TraceStep,
@@ -356,6 +361,20 @@ export async function searchTest(params: {
   return res.json();
 }
 
+export async function fetchGalaxyChunks(params?: {
+  subject?: string | null;
+  doc_id?: string | null;
+  limit?: number;
+}): Promise<GalaxyChunksResponse> {
+  const url = new URL(`${API_BASE_URL}/chunks/galaxy`);
+  if (params?.subject) url.searchParams.set("subject", params.subject);
+  if (params?.doc_id) url.searchParams.set("doc_id", params.doc_id);
+  if (params?.limit) url.searchParams.set("limit", String(params.limit));
+  const res = await apiFetch(url.toString(), { cache: "no-store" });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
 // ── Conversations & Chat ──────────────────────────────────────────────────────
 
 export async function fetchConversations(): Promise<ChatThread[]> {
@@ -522,6 +541,81 @@ export async function generateFlashcards(params: {
       mode: params.mode || "auto",
       provider: params.provider || "auto",
     }),
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function submitFlashcardReview(params: {
+  card_id: string;
+  rating: SM2Rating;
+  subject?: string | null;
+  topic?: string | null;
+  front?: string | null;
+}): Promise<FlashcardReviewSchedule> {
+  const res = await apiFetch(`${API_BASE_URL}/flashcards/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      card_id: params.card_id,
+      rating: params.rating,
+      subject: params.subject || null,
+      topic: params.topic || null,
+      front: params.front || null,
+    }),
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function fetchFlashcardReviews(): Promise<
+  FlashcardReviewSchedule[]
+> {
+  const res = await apiFetch(`${API_BASE_URL}/flashcards/reviews`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function generateQuiz(params: {
+  subject?: string | null;
+  doc_ids?: string[];
+  topic?: string | null;
+  count?: number;
+  mode?: LLMMode;
+  provider?: ProviderPreference;
+}): Promise<QuizGenerateResponse> {
+  const res = await apiFetch(`${API_BASE_URL}/quiz/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      subject: params.subject || "all",
+      doc_ids: params.doc_ids ?? [],
+      topic: params.topic || null,
+      count: params.count ?? 7,
+      mode: params.mode || "auto",
+      provider: params.provider || "auto",
+    }),
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function gradeQuiz(params: {
+  quiz_id: string;
+  answers: Array<{
+    question_id: string;
+    selected_option?: number | null;
+    text_answer?: string | null;
+  }>;
+  mode?: LLMMode;
+  provider?: ProviderPreference;
+}): Promise<QuizGradeResponse> {
+  const res = await apiFetch(`${API_BASE_URL}/quiz/grade`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
   });
   if (!res.ok) throw new Error(await parseErrorDetail(res));
   return res.json();

@@ -241,15 +241,103 @@ export interface ToastNotification {
 }
 
 export type FlashcardDifficulty = "Easy" | "Medium" | "Hard";
+export type SM2Rating = "again" | "good" | "easy";
+
+export interface FlashcardQuickNotes {
+  bullets: string[];
+  key_formula_or_definition: string;
+}
 
 export interface FlashcardItem {
   id: string;
   front: string;
   back: string;
+  quick_notes?: FlashcardQuickNotes;
   doc_id: string;
   file_name: string;
   page_number: number;
   difficulty: FlashcardDifficulty;
+}
+
+export interface FlashcardReviewSchedule {
+  review_id: string;
+  card_id: string;
+  subject?: string | null;
+  topic?: string | null;
+  front?: string | null;
+  rating: SM2Rating;
+  ease_factor: number;
+  interval_days: number;
+  repetitions: number;
+  next_review_at: string;
+  last_reviewed_at: string;
+  is_due?: boolean;
+}
+
+export interface GalaxyChunkPoint {
+  child_id: string;
+  parent_id: string;
+  doc_id: string;
+  subject: string;
+  file_name: string;
+  page_number: number;
+  heading: string;
+  token_count: number;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface GalaxyChunksResponse {
+  total_chunks: number;
+  chunks: GalaxyChunkPoint[];
+}
+
+export interface QuizQuestionItem {
+  id: string;
+  question_type: "mcq" | "short_answer";
+  question: string;
+  topic: string;
+  marks: number;
+  options: string[];
+  doc_id: string;
+  file_name: string;
+  page_number: number;
+}
+
+export interface QuizGenerateResponse {
+  quiz_id: string;
+  subject: string;
+  topic: string | null;
+  total_marks: number;
+  questions: QuizQuestionItem[];
+}
+
+export interface QuizQuestionBreakdown {
+  question_id: string;
+  question_type: "mcq" | "short_answer";
+  question: string;
+  topic: string;
+  marks: number;
+  earned_marks: number;
+  is_correct: boolean;
+  selected_option: number | null;
+  correct_option: number | null;
+  expected_answer: string;
+  feedback: string;
+  doc_id: string;
+  file_name: string;
+  page_number: number;
+}
+
+export interface QuizGradeResponse {
+  quiz_id: string;
+  subject: string;
+  earned_marks: number;
+  total_marks: number;
+  score_percent: number;
+  weak_topics: string[];
+  breakdown: QuizQuestionBreakdown[];
 }
 
 export interface TopicLinkItem {
@@ -285,4 +373,5 @@ export interface UserPreferences {
   offlineMode: boolean;
   provider: ProviderPreference;
   studyMode: StudyMode;
+  lowPower3D?: boolean;
 }

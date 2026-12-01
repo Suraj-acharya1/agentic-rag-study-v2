@@ -131,6 +131,54 @@ body {
   animation-delay: 0.36s;
 }
 
+/* 3D Orb assistant animations (gpu-composited transform/opacity only) */
+@keyframes orbFloatIdle {
+  0%,
+  100% {
+    transform: translateY(0px) scale(1);
+  }
+  50% {
+    transform: translateY(-5px) scale(1.02);
+  }
+}
+
+@keyframes orbPulseActive {
+  0%,
+  100% {
+    transform: scale(0.98);
+    filter: brightness(1);
+  }
+  50% {
+    transform: scale(1.06);
+    filter: brightness(1.16);
+  }
+}
+
+@keyframes orbRippleActive {
+  0%,
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+  33% {
+    transform: scale(1.05) rotate(2deg);
+  }
+  66% {
+    transform: scale(0.97) rotate(-2deg);
+  }
+}
+
+.orb-float-idle {
+  animation: orbFloatIdle 4.2s ease-in-out infinite;
+}
+
+.orb-pulse-active {
+  animation: orbPulseActive 1.4s ease-in-out infinite;
+}
+
+.orb-ripple-active {
+  animation: orbRippleActive 0.9s ease-in-out infinite;
+}
+
 /* Long-form answer typography */
 .rag-prose {
   font-family: var(--font-inter), ui-sans-serif, system-ui, sans-serif;

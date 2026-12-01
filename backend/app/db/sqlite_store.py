@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -247,6 +249,37 @@ class SQLiteStore:
 
                 CREATE INDEX IF NOT EXISTS idx_flashcard_decks_user
                     ON flashcard_decks(user_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS flashcard_reviews (
+                    review_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    subject TEXT,
+                    topic TEXT,
+                    front TEXT,
+                    rating TEXT NOT NULL,
+                    ease_factor REAL NOT NULL DEFAULT 2.5,
+                    interval_days INTEGER NOT NULL DEFAULT 1,
+                    repetitions INTEGER NOT NULL DEFAULT 0,
+                    next_review_at TEXT NOT NULL,
+                    last_reviewed_at TEXT NOT NULL,
+                    UNIQUE(user_id, card_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_flashcard_reviews_user_due
+                    ON flashcard_reviews(user_id, next_review_at ASC);
+
+                CREATE TABLE IF NOT EXISTS quiz_sessions (
+                    quiz_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    subject TEXT,
+                    topic TEXT,
+                    questions_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_quiz_sessions_user
+                    ON quiz_sessions(user_id, created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS shares (
                     share_id TEXT PRIMARY KEY,
@@ -1012,7 +1045,262 @@ class SQLiteStore:
             )
             return int(cur.rowcount)
 
-    # ── Flashcard Decks, Study Activity, Feedback & Dashboard ─────────────────
+    # ── Flashcard Decks, SM-2 Reviews, Quizzes, Galaxy, Study Activity & Feedback
+
+    def list_galaxy_chunks(
+        self,
+        *,
+        user_id: str,
+        subject: Optional[str] = None,
+        doc_id: Optional[str] = None,
+        limit: int = 400,
+    ) -> list[dict[str, Any]]:
+        """
+        Return user-scoped document chunks with deterministic subject/document-clustered 3D
+        coordinates (x, y, z in [-1, 1]) for the interactive 3D Knowledge Galaxy.
+        """
+        sql = (
+            "SELECT child_id, parent_id, doc_id, subject, file_name, page_number, heading, token_count "
+            "FROM child_chunks WHERE user_id = ?"
+        )
+        params: list[Any] = [user_id]
+        if subject and subject.strip() and subject.strip().lower() != "all":
+            sql += " AND subject = ?"
+            params.append(subject.strip())
+        if doc_id and doc_id.strip():
+            sql += " AND doc_id = ?"
+            params.append(doc_id.strip())
+        sql += " ORDER BY subject ASC, doc_id ASC, page_number ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        subjects = sorted({str(r["subject"] or "General") for r in rows})
+        subj_index = {s: idx for idx, s in enumerate(subjects)}
+        subj_total = max(1, len(subjects))
+
+        points: list[dict[str, Any]] = []
+        for row in rows:
+            cid = str(row["child_id"])
+            subj = str(row["subject"] or "General")
+            s_idx = subj_index.get(subj, 0)
+            # Cluster center on a tilted spherical shell per Subject
+            base_angle = (2.0 * math.pi * s_idx) / subj_total
+            base_elev = 0.28 * math.sin(s_idx * 1.7)
+            cluster_r = 0.52 if subj_total > 1 else 0.0
+            cx = cluster_r * math.cos(base_angle)
+            cz = cluster_r * math.sin(base_angle)
+            cy = base_elev
+
+            digest = hashlib.md5(cid.encode("utf-8")).digest()
+            u1 = (int.from_bytes(digest[0:4], "big") / 0xFFFFFFFF) * 2.0 - 1.0
+            u2 = (int.from_bytes(digest[4:8], "big") / 0xFFFFFFFF) * 2.0 - 1.0
+            u3 = (int.from_bytes(digest[8:12], "big") / 0xFFFFFFFF) * 2.0 - 1.0
+            spread = 0.36 if subj_total > 1 else 0.72
+            page_bias = ((int(row["page_number"]) % 12) - 5.5) * 0.018
+
+            points.append(
+                {
+                    "child_id": cid,
+                    "parent_id": str(row["parent_id"]),
+                    "doc_id": str(row["doc_id"]),
+                    "subject": subj,
+                    "file_name": str(row["file_name"]),
+                    "page_number": int(row["page_number"]),
+                    "heading": str(row["heading"]),
+                    "token_count": int(row["token_count"]),
+                    "x": round(max(-1.0, min(1.0, cx + u1 * spread)), 4),
+                    "y": round(max(-1.0, min(1.0, cy + u2 * spread + page_bias)), 4),
+                    "z": round(max(-1.0, min(1.0, cz + u3 * spread)), 4),
+                }
+            )
+        return points
+
+    def schedule_flashcard_review(
+        self,
+        *,
+        user_id: str,
+        card_id: str,
+        rating: str,
+        subject: Optional[str] = None,
+        topic: Optional[str] = None,
+        front: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Update SM-2 spaced repetition state for a card rated 'again', 'good', or 'easy'.
+        """
+        norm_rating = rating.strip().lower()
+        if norm_rating not in {"again", "good", "easy"}:
+            raise ValueError("Rating must be 'again', 'good', or 'easy'.")
+
+        quality_map = {"again": 1, "good": 4, "easy": 5}
+        q = quality_map[norm_rating]
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM flashcard_reviews WHERE user_id = ? AND card_id = ?",
+                (user_id, card_id),
+            ).fetchone()
+
+            if existing is not None:
+                review_id = str(existing["review_id"])
+                ef = float(existing["ease_factor"])
+                prev_interval = int(existing["interval_days"])
+                reps = int(existing["repetitions"])
+            else:
+                review_id = str(uuid.uuid4())
+                ef = 2.5
+                prev_interval = 0
+                reps = 0
+
+            if norm_rating == "again":
+                new_reps = 0
+                new_interval = 0
+                new_ef = max(1.3, round(ef - 0.2, 2))
+                next_due = now + timedelta(minutes=10)
+            else:
+                ef_calc = ef + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02))
+                new_ef = max(1.3, round(ef_calc, 2))
+                new_reps = reps + 1
+                if new_reps == 1:
+                    new_interval = 4 if norm_rating == "easy" else 1
+                elif new_reps == 2:
+                    new_interval = 10 if norm_rating == "easy" else 6
+                else:
+                    mult = 1.3 if norm_rating == "easy" else 1.0
+                    new_interval = max(1, round(max(1, prev_interval) * new_ef * mult))
+                next_due = now + timedelta(days=new_interval)
+
+            next_due_iso = next_due.isoformat()
+            conn.execute(
+                """
+                INSERT INTO flashcard_reviews (
+                    review_id, user_id, card_id, subject, topic, front, rating,
+                    ease_factor, interval_days, repetitions, next_review_at, last_reviewed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, card_id) DO UPDATE SET
+                    subject = COALESCE(excluded.subject, flashcard_reviews.subject),
+                    topic = COALESCE(excluded.topic, flashcard_reviews.topic),
+                    front = COALESCE(excluded.front, flashcard_reviews.front),
+                    rating = excluded.rating,
+                    ease_factor = excluded.ease_factor,
+                    interval_days = excluded.interval_days,
+                    repetitions = excluded.repetitions,
+                    next_review_at = excluded.next_review_at,
+                    last_reviewed_at = excluded.last_reviewed_at
+                """,
+                (
+                    review_id,
+                    user_id,
+                    card_id,
+                    subject,
+                    topic,
+                    front,
+                    norm_rating,
+                    new_ef,
+                    new_interval,
+                    new_reps,
+                    next_due_iso,
+                    now_iso,
+                ),
+            )
+
+        self.log_study_activity(
+            user_id=user_id,
+            activity_type=(
+                "flashcard_review_again"
+                if norm_rating == "again"
+                else "flashcard_got_it"
+            ),
+            subject=subject,
+            topic=topic or (front[:100] if front else card_id),
+            metadata={"card_id": card_id, "sm2_rating": norm_rating, "interval_days": new_interval},
+        )
+
+        return {
+            "review_id": review_id,
+            "card_id": card_id,
+            "rating": norm_rating,
+            "ease_factor": new_ef,
+            "interval_days": new_interval,
+            "repetitions": new_reps,
+            "next_review_at": next_due_iso,
+            "last_reviewed_at": now_iso,
+        }
+
+    def list_flashcard_reviews(self, user_id: str) -> list[dict[str, Any]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM flashcard_reviews
+                WHERE user_id = ?
+                ORDER BY next_review_at ASC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "review_id": str(r["review_id"]),
+                "card_id": str(r["card_id"]),
+                "subject": r["subject"],
+                "topic": r["topic"],
+                "front": r["front"],
+                "rating": str(r["rating"]),
+                "ease_factor": float(r["ease_factor"]),
+                "interval_days": int(r["interval_days"]),
+                "repetitions": int(r["repetitions"]),
+                "next_review_at": str(r["next_review_at"]),
+                "last_reviewed_at": str(r["last_reviewed_at"]),
+                "is_due": str(r["next_review_at"]) <= now_iso,
+            }
+            for r in rows
+        ]
+
+    def save_quiz_session(
+        self,
+        *,
+        quiz_id: str,
+        user_id: str,
+        subject: Optional[str],
+        topic: Optional[str],
+        questions: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO quiz_sessions (quiz_id, user_id, subject, topic, questions_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (quiz_id, user_id, subject, topic, json.dumps(list(questions)), created_at),
+            )
+        return {
+            "quiz_id": quiz_id,
+            "subject": subject,
+            "topic": topic,
+            "questions": list(questions),
+            "created_at": created_at,
+        }
+
+    def get_quiz_session(self, quiz_id: str, user_id: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM quiz_sessions WHERE quiz_id = ? AND user_id = ?",
+                (quiz_id, user_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "quiz_id": str(row["quiz_id"]),
+            "subject": row["subject"],
+            "topic": row["topic"],
+            "questions": json.loads(row["questions_json"] or "[]"),
+            "created_at": str(row["created_at"]),
+        }
 
     def save_flashcard_deck(
         self,
@@ -1236,7 +1524,7 @@ class SQLiteStore:
             elif atype == "quiz":
                 score_val = float(row["score"]) if row["score"] is not None else 0.0
                 quiz_scores.append(score_val)
-                if score_val < 70.0:
+                if score_val < 70.0 and not meta.get("has_granular_topics"):
                     label = topic or f"{subj} Quiz"
                     key = (subj, label)
                     entry = weak_map.setdefault(
@@ -1250,6 +1538,20 @@ class SQLiteStore:
                         },
                     )
                     entry["low_quiz_count"] += 1
+            elif atype == "quiz_weak_topic":
+                label = topic or f"{subj} Quiz Topic"
+                key = (subj, label)
+                entry = weak_map.setdefault(
+                    key,
+                    {
+                        "subject": subj,
+                        "topic": label,
+                        "review_again_count": 0,
+                        "mastered_count": 0,
+                        "low_quiz_count": 0,
+                    },
+                )
+                entry["low_quiz_count"] += 1
             elif atype == "chat":
                 total_chats += 1
                 if meta.get("grounded", True):

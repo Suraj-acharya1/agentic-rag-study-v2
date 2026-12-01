@@ -20,6 +20,7 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   offlineMode: false,
   provider: "auto",
   studyMode: "study",
+  lowPower3D: false,
 };
 
 function readJson<T>(key: string, fallback: T): T {

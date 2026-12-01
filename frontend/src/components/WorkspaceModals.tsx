@@ -2,24 +2,30 @@
 
 import React, { useEffect, useState } from "react";
 import {
-  AlertTriangle,
   Bookmark,
-  ExternalLink,
   FileText,
   FolderUp,
   Loader2,
   Moon,
   RefreshCw,
   Search,
+  Sparkles,
   Sun,
   Trash2,
   X,
 } from "lucide-react";
-import { ACCEPTED_UPLOAD_EXTENSIONS, searchTest } from "@/lib/api";
+import { KnowledgeGalaxy } from "@/components/KnowledgeGalaxy";
+import { LibraryShelf } from "@/components/LibraryShelf";
+import {
+  ACCEPTED_UPLOAD_EXTENSIONS,
+  fetchGalaxyChunks,
+  searchTest,
+} from "@/lib/api";
 import type { WorkspaceModalKind } from "@/components/Sidebar";
 import type {
   ActivePdfTarget,
   DocumentItem,
+  GalaxyChunkPoint,
   HealthResponse,
   SavedCitation,
   SearchHit,
@@ -86,6 +92,7 @@ export function WorkspaceModals({
               documents={documents}
               subjects={subjects}
               activeSubject={activeSubject}
+              lowPower3D={preferences.lowPower3D}
               onUploadFiles={onUploadFiles}
               onDeleteDocument={onDeleteDocument}
               onOpenPdf={(doc) => {
@@ -104,6 +111,7 @@ export function WorkspaceModals({
             <SearchInspectorView
               subjects={subjects}
               documents={documents}
+              lowPower3D={preferences.lowPower3D}
               onOpenHit={(hit) => {
                 onOpenPdfTarget({
                   doc_id: hit.doc_id,
@@ -111,6 +119,15 @@ export function WorkspaceModals({
                   page_number: hit.page_number,
                   subject: hit.subject,
                   highlight_snippet: hit.child_text,
+                });
+                onClose();
+              }}
+              onOpenChunk={(chunk) => {
+                onOpenPdfTarget({
+                  doc_id: chunk.doc_id,
+                  file_name: chunk.file_name,
+                  page_number: chunk.page_number,
+                  subject: chunk.subject,
                 });
                 onClose();
               }}
@@ -152,6 +169,7 @@ function PdfLibraryView({
   documents,
   subjects,
   activeSubject,
+  lowPower3D,
   onUploadFiles,
   onDeleteDocument,
   onOpenPdf,
@@ -159,6 +177,7 @@ function PdfLibraryView({
   documents: DocumentItem[];
   subjects: string[];
   activeSubject: string | null;
+  lowPower3D?: boolean;
   onUploadFiles: (files: FileList, subject: string) => Promise<void>;
   onDeleteDocument: (docId: string) => Promise<void>;
   onOpenPdf: (doc: DocumentItem) => void;
@@ -169,7 +188,6 @@ function PdfLibraryView({
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [uploadCount, setUploadCount] = useState(0);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -267,77 +285,17 @@ function PdfLibraryView({
         </div>
       )}
 
-      {/* Document List */}
+      {/* 3D Perspective Subject Library Shelf */}
       <div>
         <h3 className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)] mb-2.5">
-          Indexed Documents ({documents.length})
+          3D Subject Library Shelf ({documents.length})
         </h3>
-        {documents.length === 0 ? (
-          <p className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 p-5 text-center text-xs text-[var(--text-muted)]">
-            No documents uploaded yet.
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {documents.map((doc) => (
-              <div
-                key={doc.doc_id}
-                className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-3"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <FileText className="h-4 w-4 shrink-0 text-[var(--accent-coral)]" />
-                    <span className="truncate text-sm font-medium text-[var(--text-primary)]">
-                      {doc.file_name}
-                    </span>
-                    <span className="rounded-full bg-[var(--accent-blue)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--accent-blue)]">
-                      {doc.subject}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-[var(--text-muted)]">
-                    <span>{doc.page_count} pages</span>
-                    {doc.scanned_pages.length > 0 && (
-                      <span className="inline-flex items-center gap-1 text-amber-500">
-                        <AlertTriangle className="h-3 w-3" />
-                        OCR pages: {doc.scanned_pages.join(", ")}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => onOpenPdf(doc)}
-                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    <span>Open</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={deletingId === doc.doc_id}
-                    onClick={async () => {
-                      setDeletingId(doc.doc_id);
-                      try {
-                        await onDeleteDocument(doc.doc_id);
-                      } finally {
-                        setDeletingId(null);
-                      }
-                    }}
-                    className="rounded-xl border border-[var(--border-subtle)] p-1.5 text-[var(--text-muted)] hover:border-rose-500/40 hover:text-rose-400 disabled:opacity-40 cursor-pointer"
-                    title="Delete document"
-                  >
-                    {deletingId === doc.doc_id ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+        <LibraryShelf
+          documents={documents}
+          lowPower={lowPower3D}
+          onOpenPdf={onOpenPdf}
+          onDeleteDocument={onDeleteDocument}
+        />
       </div>
     </div>
   );
@@ -346,19 +304,42 @@ function PdfLibraryView({
 function SearchInspectorView({
   subjects,
   documents,
+  lowPower3D,
   onOpenHit,
+  onOpenChunk,
 }: {
   subjects: string[];
   documents: DocumentItem[];
+  lowPower3D?: boolean;
   onOpenHit: (hit: SearchHit) => void;
+  onOpenChunk: (chunk: GalaxyChunkPoint) => void;
 }) {
   const [query, setQuery] = useState("");
   const [subject, setSubject] = useState("");
   const [docId, setDocId] = useState("");
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<SearchHit[]>([]);
+  const [galaxyChunks, setGalaxyChunks] = useState<GalaxyChunkPoint[]>([]);
   const [searched, setSearched] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchGalaxyChunks({
+      subject: subject || null,
+      doc_id: docId || null,
+      limit: 400,
+    })
+      .then((res) => {
+        if (active) setGalaxyChunks(res.chunks);
+      })
+      .catch(() => {
+        if (active) setGalaxyChunks([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [subject, docId, documents.length]);
 
   const handleRun = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -453,6 +434,14 @@ function SearchInspectorView({
           No matching chunks found.
         </p>
       )}
+
+      <KnowledgeGalaxy
+        chunks={galaxyChunks}
+        searchHits={results}
+        query={query}
+        lowPower={lowPower3D}
+        onSelectChunk={onOpenChunk}
+      />
 
       <div className="space-y-3">
         {results.map((hit, idx) => (
@@ -626,6 +615,34 @@ function CustomizeView({
               <span>Light</span>
             </button>
           </div>
+        </div>
+      </div>
+
+      {/* Low-Power 3D Mode */}
+      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-4">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
+              <span>Reduced 3D Effects (Low-Power Mode)</span>
+            </p>
+            <p className="text-xs text-[var(--text-muted)]">
+              Automatically enabled on low-core devices or prefers-reduced-motion
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onUpdatePreferences({ lowPower3D: !preferences.lowPower3D })
+            }
+            className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+              preferences.lowPower3D
+                ? "border-[var(--accent-blue)] bg-[var(--accent-blue)] text-white"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            {preferences.lowPower3D ? "Low-Power On" : "Full 3D (60fps)"}
+          </button>
         </div>
       </div>
 
