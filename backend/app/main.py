@@ -3,16 +3,22 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sys
 import uuid
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, get_args, get_origin
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
+from slowapi.util import get_remote_address
 
 
 def _patch_pydantic_py390_literal() -> None:
@@ -45,7 +51,18 @@ def _patch_pydantic_py390_literal() -> None:
 _patch_pydantic_py390_literal()
 
 from app.agent.flashcards import DifficultyLevel, generate_flashcards_and_links
-from app.agent.graph import AgenticRAGGraph
+from app.agent.graph import NOT_FOUND_MESSAGE, AgenticRAGGraph
+from app.auth import (
+    SESSION_COOKIE_NAME,
+    AuthUser,
+    create_access_token,
+    extract_display_name,
+    get_current_user,
+    hash_password,
+    normalize_email,
+    resolve_jwt_secret,
+    verify_password,
+)
 from app.agent.llm_router import (
     LLMMode,
     LLMRouter,
@@ -135,6 +152,7 @@ class HistoryMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
     history: List[HistoryMessage] = Field(default_factory=list)
+    conversation_id: Optional[str] = None
     subject: Optional[str] = None
     doc_id: Optional[str] = None
     attached_doc_ids: List[str] = Field(default_factory=list)
@@ -142,6 +160,66 @@ class ChatRequest(BaseModel):
     provider: Optional[ProviderPreference] = None
     study_mode: Literal["study", "exam", "eli5"] = "study"
     strict_grounding: bool = True
+
+
+class AuthRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=6, max_length=128)
+    remember_me: bool = True
+
+
+class AuthUserResponse(BaseModel):
+    user_id: str
+    email: str
+    display_name: str
+    created_at: str = ""
+
+
+class AuthSessionResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: AuthUserResponse
+
+
+class SubjectCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    pinned: bool = False
+
+
+class ConversationCreateRequest(BaseModel):
+    conversation_id: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=200)
+    subject: Optional[str] = None
+
+
+class ConversationPatchRequest(BaseModel):
+    title: Optional[str] = None
+    pinned: Optional[bool] = None
+
+
+class StudyActivityRequest(BaseModel):
+    activity_type: Literal[
+        "flashcard_got_it",
+        "flashcard_review_again",
+        "quiz",
+        "chat",
+        "upload",
+    ]
+    subject: Optional[str] = None
+    topic: Optional[str] = None
+    score: Optional[float] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class FeedbackRequest(BaseModel):
+    conversation_id: Optional[str] = None
+    message_id: Optional[str] = None
+    query: str = Field(..., min_length=1)
+    retrieved_chunks: List[Dict[str, Any]] = Field(default_factory=list)
+    answer: str = Field(..., min_length=1)
+    rating: int = Field(..., ge=-1, le=1)
+    citation_confidence: Optional[float] = None
+    grounded: bool = True
 
 
 class UploadJobResponse(BaseModel):
@@ -160,6 +238,8 @@ class SubjectCountItem(BaseModel):
     subject: str
     document_count: int
     total_pages: int
+    chat_count: int = 0
+    pinned: bool = False
 
 
 class DocumentPageItem(BaseModel):
@@ -270,7 +350,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         cfg.ensure_directories()
-        sqlite_store = SQLiteStore(cfg.resolved_sqlite_path)
+        sqlite_store = SQLiteStore(
+            cfg.resolved_sqlite_path, database_url=cfg.database_url
+        )
+        jwt_secret = resolve_jwt_secret(cfg.jwt_secret, cfg.resolved_data_dir)
         pdf_parser = parser or PDFParser(
             max_pages=cfg.max_pdf_pages,
             fast_extract_threshold=cfg.fast_pdf_extract_threshold,
@@ -344,6 +427,7 @@ def create_app(
         )
 
         app.state.settings = cfg
+        app.state.jwt_secret = jwt_secret
         app.state.store = sqlite_store
         app.state.parser = pdf_parser
         app.state.chunker = chunker
@@ -392,13 +476,38 @@ def create_app(
                     pass
             indexer.close()
 
-    app = FastAPI(
-        title="Agentic RAG Study Backend",
-        version="0.2.0",
-        description="Phase 1 & 2: PDF Ingestion, Hybrid Search, Reranking, Agentic CRAG & SSE Streaming",
-        lifespan=lifespan,
+    limiter = Limiter(
+        key_func=get_remote_address,
+        default_limits=[cfg.rate_limit_default],
     )
 
+    app = FastAPI(
+        title="Agentic RAG Study Backend",
+        version="0.3.0",
+        description="Upgrade Sprint 2: Multi-User Auth, Isolated Per-User RAG, Dashboard & Mobile PWA",
+        lifespan=lifespan,
+    )
+    app.state.limiter = limiter
+
+    @app.exception_handler(RateLimitExceeded)
+    async def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many requests. Please slow down and try again shortly."},
+        )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception):
+        safe = sanitize_error_message(
+            exc,
+            secrets=(cfg.gemini_api_key, cfg.groq_api_key, cfg.qdrant_api_key),
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Internal server error: {safe}"},
+        )
+
+    app.add_middleware(SlowAPIMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.parsed_allowed_origins,
@@ -423,9 +532,135 @@ def create_app(
             if snapshot.get("status") in ("completed", "failed"):
                 q.put_nowait(None)
 
+    def _set_auth_cookie(
+        response: Response,
+        token: str,
+        remember_me: bool,
+    ) -> None:
+        max_age = (
+            cfg.jwt_remember_days * 86400
+            if remember_me
+            else cfg.jwt_expire_hours * 3600
+        )
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            max_age=max_age,
+            path="/",
+        )
+
+    @app.post("/auth/signup", response_model=AuthSessionResponse)
+    @limiter.limit(cfg.rate_limit_auth)
+    async def signup(
+        request: Request,
+        response: Response,
+        payload: AuthRequest,
+    ) -> AuthSessionResponse:
+        store: SQLiteStore = app.state.store
+        try:
+            clean_email = normalize_email(payload.email)
+            pw_hash = hash_password(payload.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if store.get_user_by_email(clean_email) is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists. Please sign in.",
+            )
+
+        user_id = str(uuid.uuid4())
+        display_name = extract_display_name(clean_email)
+        created = store.create_user(
+            user_id=user_id,
+            email=clean_email,
+            display_name=display_name,
+            password_hash=pw_hash,
+        )
+        auth_user = AuthUser(
+            user_id=created.user_id,
+            email=created.email,
+            display_name=created.display_name,
+            created_at=created.created_at,
+        )
+        ttl = timedelta(
+            days=cfg.jwt_remember_days if payload.remember_me else 0,
+            hours=0 if payload.remember_me else cfg.jwt_expire_hours,
+        )
+        token = create_access_token(auth_user, app.state.jwt_secret, ttl)
+        _set_auth_cookie(response, token, payload.remember_me)
+        return AuthSessionResponse(
+            access_token=token,
+            user=AuthUserResponse(
+                user_id=auth_user.user_id,
+                email=auth_user.email,
+                display_name=auth_user.display_name,
+                created_at=auth_user.created_at,
+            ),
+        )
+
+    @app.post("/auth/login", response_model=AuthSessionResponse)
+    @limiter.limit(cfg.rate_limit_auth)
+    async def login(
+        request: Request,
+        response: Response,
+        payload: AuthRequest,
+    ) -> AuthSessionResponse:
+        store: SQLiteStore = app.state.store
+        try:
+            clean_email = normalize_email(payload.email)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        user_row = store.get_user_by_email(clean_email)
+        if user_row is None or not verify_password(payload.password, user_row.password_hash):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid email or password.",
+            )
+
+        auth_user = AuthUser(
+            user_id=user_row.user_id,
+            email=user_row.email,
+            display_name=user_row.display_name,
+            created_at=user_row.created_at,
+        )
+        ttl = timedelta(
+            days=cfg.jwt_remember_days if payload.remember_me else 0,
+            hours=0 if payload.remember_me else cfg.jwt_expire_hours,
+        )
+        token = create_access_token(auth_user, app.state.jwt_secret, ttl)
+        _set_auth_cookie(response, token, payload.remember_me)
+        return AuthSessionResponse(
+            access_token=token,
+            user=AuthUserResponse(
+                user_id=auth_user.user_id,
+                email=auth_user.email,
+                display_name=auth_user.display_name,
+                created_at=auth_user.created_at,
+            ),
+        )
+
+    @app.post("/auth/logout")
+    async def logout(response: Response) -> Dict[str, str]:
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return {"status": "logged_out"}
+
+    @app.get("/auth/me", response_model=AuthUserResponse)
+    async def auth_me(user: AuthUser = Depends(get_current_user)) -> AuthUserResponse:
+        return AuthUserResponse(
+            user_id=user.user_id,
+            email=user.email,
+            display_name=user.display_name,
+            created_at=user.created_at,
+        )
+
     def _ingest_sync(
         *,
         doc_id: str,
+        user_id: str,
         file_path: Path,
         original_name: str,
         clean_subject: str,
@@ -445,7 +680,9 @@ def create_app(
         )
         if on_stage:
             on_stage("chunking", f"Chunking {parsed.page_count} page(s)…", 50)
-        chunked = chunker.chunk_pages(doc_id=doc_id, pages=parsed.pages)
+        chunked = chunker.chunk_pages(
+            doc_id=doc_id, pages=parsed.pages, user_id=user_id
+        )
 
         store.save_document(
             doc_id=doc_id,
@@ -456,13 +693,20 @@ def create_app(
             scanned_pages=parsed.scanned_pages,
             ocr_pages=parsed.ocr_pages,
             warnings=parsed.warnings,
+            user_id=user_id,
         )
-        store.save_parent_chunks(chunked.parents)
-        store.save_child_chunks(chunked.children)
+        store.save_parent_chunks(chunked.parents, user_id=user_id)
+        store.save_child_chunks(chunked.children, user_id=user_id)
 
         if on_stage:
             on_stage("indexing", f"Indexing {len(chunked.children)} chunks…", 75)
-        indexer.index_children(chunked.children)
+        indexer.index_children(chunked.children, user_id=user_id)
+        store.log_study_activity(
+            user_id=user_id,
+            activity_type="upload",
+            subject=clean_subject,
+            topic=original_name,
+        )
 
         return UploadResponse(
             doc_id=doc_id,
@@ -480,6 +724,7 @@ def create_app(
         *,
         job_id: str,
         doc_id: str,
+        user_id: str,
         file_path: Path,
         original_name: str,
         clean_subject: str,
@@ -499,6 +744,7 @@ def create_app(
                 result = await asyncio.to_thread(
                     _ingest_sync,
                     doc_id=doc_id,
+                    user_id=user_id,
                     file_path=file_path,
                     original_name=original_name,
                     clean_subject=clean_subject,
@@ -515,7 +761,7 @@ def create_app(
                     },
                 )
             except (PDFPageLimitError, UnsupportedFileTypeError, FileSizeLimitError) as exc:
-                store.delete_document(doc_id)
+                store.delete_document(doc_id, user_id=user_id)
                 if file_path.exists():
                     file_path.unlink(missing_ok=True)
                 _publish_job_update(
@@ -528,7 +774,7 @@ def create_app(
                     },
                 )
             except Exception as exc:
-                store.delete_document(doc_id)
+                store.delete_document(doc_id, user_id=user_id)
                 if file_path.exists():
                     file_path.unlink(missing_ok=True)
                 safe_err = sanitize_error_message(
@@ -550,6 +796,7 @@ def create_app(
         subject: str = Form(...),
         background: bool = Form(default=False),
         async_query: Optional[bool] = Query(default=None, alias="async"),
+        user: AuthUser = Depends(get_current_user),
     ):
         clean_subject = subject.strip()
         if not clean_subject:
@@ -590,6 +837,7 @@ def create_app(
             job_payload: Dict[str, Any] = {
                 "job_id": job_id,
                 "doc_id": doc_id,
+                "user_id": user.user_id,
                 "file_name": original_name,
                 "subject": clean_subject,
                 "status": "queued",
@@ -603,6 +851,7 @@ def create_app(
                 _run_background_upload(
                     job_id=job_id,
                     doc_id=doc_id,
+                    user_id=user.user_id,
                     file_path=stored_path,
                     original_name=original_name,
                     clean_subject=clean_subject,
@@ -610,13 +859,17 @@ def create_app(
             )
             app.state.upload_tasks.add(task)
             task.add_done_callback(app.state.upload_tasks.discard)
-            return JSONResponse(status_code=202, content=job_payload)
+            return JSONResponse(
+                status_code=202,
+                content={k: v for k, v in job_payload.items() if k != "user_id"},
+            )
 
         store: SQLiteStore = app.state.store
         try:
             result = await asyncio.to_thread(
                 _ingest_sync,
                 doc_id=doc_id,
+                user_id=user.user_id,
                 file_path=stored_path,
                 original_name=original_name,
                 clean_subject=clean_subject,
@@ -630,7 +883,7 @@ def create_app(
                 detail=sanitize_error_message(exc, secrets=_secrets_tuple()),
             ) from exc
         except Exception as exc:
-            store.delete_document(doc_id)
+            store.delete_document(doc_id, user_id=user.user_id)
             if stored_path.exists():
                 stored_path.unlink(missing_ok=True)
             raise HTTPException(
@@ -641,25 +894,37 @@ def create_app(
             ) from exc
 
     @app.get("/upload/status/{job_id}", response_model=UploadJobResponse)
-    async def get_upload_status(job_id: str) -> UploadJobResponse:
+    async def get_upload_status(
+        job_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> UploadJobResponse:
         job = app.state.upload_jobs.get(job_id)
-        if not job:
+        if not job or job.get("user_id") != user.user_id:
             raise HTTPException(status_code=404, detail="Upload job not found.")
-        return UploadJobResponse(**job)
+        return UploadJobResponse(**{k: v for k, v in job.items() if k != "user_id"})
 
     @app.get("/upload/jobs", response_model=List[UploadJobResponse])
-    async def list_upload_jobs() -> List[UploadJobResponse]:
-        return [UploadJobResponse(**job) for job in app.state.upload_jobs.values()]
+    async def list_upload_jobs(
+        user: AuthUser = Depends(get_current_user),
+    ) -> List[UploadJobResponse]:
+        return [
+            UploadJobResponse(**{k: v for k, v in job.items() if k != "user_id"})
+            for job in app.state.upload_jobs.values()
+            if job.get("user_id") == user.user_id
+        ]
 
     @app.get("/upload/events/{job_id}")
-    async def stream_upload_events(job_id: str) -> StreamingResponse:
+    async def stream_upload_events(
+        job_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> StreamingResponse:
         job = app.state.upload_jobs.get(job_id)
-        if not job:
+        if not job or job.get("user_id") != user.user_id:
             raise HTTPException(status_code=404, detail="Upload job not found.")
 
         queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
         app.state.upload_subscribers.setdefault(job_id, []).append(queue)
-        snapshot = dict(job)
+        snapshot = {k: v for k, v in job.items() if k != "user_id"}
 
         async def event_gen():
             try:
@@ -703,16 +968,68 @@ def create_app(
         )
 
     @app.get("/subjects", response_model=List[SubjectCountItem])
-    async def list_subjects() -> List[SubjectCountItem]:
+    async def list_subjects(
+        user: AuthUser = Depends(get_current_user),
+    ) -> List[SubjectCountItem]:
         store: SQLiteStore = app.state.store
-        return [SubjectCountItem(**row) for row in store.get_subject_counts()]
+        return [
+            SubjectCountItem(**row)
+            for row in store.get_subject_counts(user_id=user.user_id)
+        ]
+
+    @app.post("/subjects", response_model=SubjectCountItem)
+    async def create_subject(
+        payload: SubjectCreateRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> SubjectCountItem:
+        clean = payload.name.strip()
+        if not clean:
+            raise HTTPException(status_code=400, detail="Subject name is required.")
+        store: SQLiteStore = app.state.store
+        store.upsert_subject(
+            user_id=user.user_id,
+            name=clean,
+            pinned=payload.pinned,
+        )
+        rows = store.get_subject_counts(user_id=user.user_id)
+        match = next((r for r in rows if r["subject"] == clean), None)
+        return SubjectCountItem(
+            **(
+                match
+                or {
+                    "subject": clean,
+                    "document_count": 0,
+                    "total_pages": 0,
+                    "chat_count": 0,
+                    "pinned": payload.pinned,
+                }
+            )
+        )
+
+    @app.delete("/subjects/{subject_name}")
+    async def delete_subject_folder(
+        subject_name: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        indexer: HybridIndexer = app.state.indexer
+        docs = store.list_documents(subject=subject_name, user_id=user.user_id)
+        for doc in docs:
+            indexer.delete_document(doc.doc_id, user_id=user.user_id)
+            store.delete_document(doc.doc_id, user_id=user.user_id)
+            p = Path(doc.file_path)
+            if p.exists():
+                p.unlink(missing_ok=True)
+        store.delete_subject_folder(user.user_id, subject_name)
+        return {"status": "deleted", "subject": subject_name, "deleted_documents": len(docs)}
 
     @app.get("/documents", response_model=List[DocumentItem])
     async def list_documents(
         subject: Optional[str] = Query(default=None),
+        user: AuthUser = Depends(get_current_user),
     ) -> List[DocumentItem]:
         store: SQLiteStore = app.state.store
-        docs = store.list_documents(subject=subject)
+        docs = store.list_documents(subject=subject, user_id=user.user_id)
         return [
             DocumentItem(
                 doc_id=d.doc_id,
@@ -728,13 +1045,17 @@ def create_app(
         ]
 
     @app.post("/search-test", response_model=SearchTestResponse)
-    async def search_test(payload: SearchTestRequest) -> SearchTestResponse:
+    async def search_test(
+        payload: SearchTestRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> SearchTestResponse:
         indexer: HybridIndexer = app.state.indexer
         hits = indexer.search(
             query=payload.query,
             subject=payload.subject,
             doc_id=payload.doc_id,
             top_k=payload.top_k,
+            user_id=user.user_id,
         )
         return SearchTestResponse(
             query=payload.query,
@@ -762,9 +1083,12 @@ def create_app(
         )
 
     @app.get("/pdf/{doc_id}")
-    async def get_pdf(doc_id: str) -> FileResponse:
+    async def get_pdf(
+        doc_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> FileResponse:
         store: SQLiteStore = app.state.store
-        doc = store.get_document(doc_id)
+        doc = store.get_document(doc_id, user_id=user.user_id)
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
 
@@ -787,13 +1111,16 @@ def create_app(
         )
 
     @app.get("/documents/{doc_id}/pages", response_model=DocumentPagesResponse)
-    async def get_document_pages(doc_id: str) -> DocumentPagesResponse:
+    async def get_document_pages(
+        doc_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> DocumentPagesResponse:
         store: SQLiteStore = app.state.store
-        doc = store.get_document(doc_id)
+        doc = store.get_document(doc_id, user_id=user.user_id)
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
 
-        parents = store.list_parent_chunks(doc_id=doc_id)
+        parents = store.list_parent_chunks(doc_id=doc_id, user_id=user.user_id)
         by_page: Dict[int, Dict[str, Any]] = {}
         for p in parents:
             entry = by_page.setdefault(
@@ -819,16 +1146,19 @@ def create_app(
         )
 
     @app.delete("/documents/{doc_id}", response_model=DeleteDocumentResponse)
-    async def delete_document(doc_id: str) -> DeleteDocumentResponse:
+    async def delete_document(
+        doc_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> DeleteDocumentResponse:
         store: SQLiteStore = app.state.store
         indexer: HybridIndexer = app.state.indexer
 
-        doc = store.get_document(doc_id)
+        doc = store.get_document(doc_id, user_id=user.user_id)
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
 
-        indexer.delete_document(doc_id)
-        store.delete_document(doc_id)
+        indexer.delete_document(doc_id, user_id=user.user_id)
+        store.delete_document(doc_id, user_id=user.user_id)
 
         pdf_path = Path(doc.file_path)
         if pdf_path.exists():
@@ -841,7 +1171,10 @@ def create_app(
         )
 
     @app.patch("/subjects/rename", response_model=RenameSubjectResponse)
-    async def rename_subject(payload: RenameSubjectRequest) -> RenameSubjectResponse:
+    async def rename_subject(
+        payload: RenameSubjectRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> RenameSubjectResponse:
         old_clean = payload.old_subject.strip()
         new_clean = payload.new_subject.strip()
         if not old_clean or not new_clean:
@@ -853,7 +1186,9 @@ def create_app(
         indexer: HybridIndexer = app.state.indexer
 
         if old_clean == new_clean:
-            docs_count = len(store.list_documents(subject=old_clean))
+            docs_count = len(
+                store.list_documents(subject=old_clean, user_id=user.user_id)
+            )
             return RenameSubjectResponse(
                 status="unchanged",
                 old_subject=old_clean,
@@ -861,8 +1196,8 @@ def create_app(
                 updated_documents=docs_count,
             )
 
-        updated_docs = store.rename_subject(old_clean, new_clean)
-        indexer.rename_subject(old_clean, new_clean)
+        updated_docs = store.rename_subject(old_clean, new_clean, user_id=user.user_id)
+        indexer.rename_subject(old_clean, new_clean, user_id=user.user_id)
 
         return RenameSubjectResponse(
             status="renamed",
@@ -871,11 +1206,105 @@ def create_app(
             updated_documents=updated_docs,
         )
 
+    @app.get("/conversations")
+    async def list_conversations(
+        user: AuthUser = Depends(get_current_user),
+    ) -> List[Dict[str, Any]]:
+        store: SQLiteStore = app.state.store
+        return store.list_conversations(user.user_id)
+
+    @app.post("/conversations")
+    async def create_conversation(
+        payload: ConversationCreateRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        conv_id = payload.conversation_id or str(uuid.uuid4())
+        try:
+            return store.upsert_conversation(
+                conversation_id=conv_id,
+                user_id=user.user_id,
+                title=payload.title.strip(),
+                subject=payload.subject,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/conversations/{conversation_id}")
+    async def get_conversation(
+        conversation_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        conv = store.get_conversation(conversation_id, user.user_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        return conv
+
+    @app.patch("/conversations/{conversation_id}")
+    async def patch_conversation(
+        conversation_id: str,
+        payload: ConversationPatchRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        updated = store.update_conversation_meta(
+            conversation_id=conversation_id,
+            user_id=user.user_id,
+            title=payload.title,
+            pinned=payload.pinned,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        return updated
+
+    @app.delete("/conversations/{conversation_id}")
+    async def delete_conversation(
+        conversation_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        deleted = store.delete_conversation(conversation_id, user.user_id)
+        if deleted == 0:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        return {"status": "deleted", "conversation_id": conversation_id}
+
     @app.post("/chat")
-    async def chat_stream(payload: ChatRequest) -> StreamingResponse:
+    async def chat_stream(
+        payload: ChatRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> StreamingResponse:
         agent_graph: AgenticRAGGraph = app.state.agent_graph
+        store: SQLiteStore = app.state.store
+
+        conv_id = payload.conversation_id
+        if conv_id:
+            title = (
+                payload.message[:41] + "…"
+                if len(payload.message) > 44
+                else payload.message
+            )
+            try:
+                store.upsert_conversation(
+                    conversation_id=conv_id,
+                    user_id=user.user_id,
+                    title=title,
+                    subject=payload.subject,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            store.append_message(
+                conversation_id=conv_id,
+                user_id=user.user_id,
+                role="user",
+                content=payload.message,
+            )
 
         async def event_generator():
+            collected_traces: List[Dict[str, Any]] = []
+            collected_citations: List[Dict[str, Any]] = []
+            done_payload: Optional[Dict[str, Any]] = None
+
             async for event_type, data in agent_graph.stream_chat(
                 query=payload.message,
                 history=[{"role": m.role, "content": m.content} for m in payload.history],
@@ -886,8 +1315,47 @@ def create_app(
                 provider=payload.provider,
                 study_mode=payload.study_mode,
                 strict_grounding=payload.strict_grounding,
+                user_id=user.user_id,
             ):
+                if event_type == "trace":
+                    collected_traces.append(data)
+                elif event_type == "citations":
+                    collected_citations = list(data.get("citations") or [])
+                elif event_type == "done":
+                    done_payload = data
                 yield f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+            if done_payload is not None:
+                ans = str(done_payload.get("answer") or "")
+                scores = [
+                    1.0 / (1.0 + math.exp(-max(-10.0, min(10.0, float(c.get("rerank_score", 0.0))))))
+                    for c in collected_citations
+                    if c.get("rerank_score") is not None
+                ]
+                avg_conf = round(sum(scores) / len(scores), 3) if scores else 0.0
+                is_grounded = bool(collected_citations) and ans != NOT_FOUND_MESSAGE
+                if conv_id:
+                    store.append_message(
+                        conversation_id=conv_id,
+                        user_id=user.user_id,
+                        role="assistant",
+                        content=ans,
+                        citations=collected_citations,
+                        traces=collected_traces,
+                        model=done_payload.get("model"),
+                        retries=int(done_payload.get("retries") or 0),
+                    )
+                store.log_study_activity(
+                    user_id=user.user_id,
+                    activity_type="chat",
+                    subject=done_payload.get("target_subject") or payload.subject,
+                    topic=payload.message[:100],
+                    score=avg_conf if collected_citations else None,
+                    metadata={
+                        "grounded": is_grounded,
+                        "citations_count": len(collected_citations),
+                    },
+                )
 
         return StreamingResponse(
             event_generator(),
@@ -900,7 +1368,10 @@ def create_app(
         )
 
     @app.post("/shares", response_model=ShareResponse)
-    async def create_share(payload: ShareCreateRequest) -> ShareResponse:
+    async def create_share(
+        payload: ShareCreateRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> ShareResponse:
         store: SQLiteStore = app.state.store
         share_id = uuid.uuid4().hex[:12]
         saved = store.save_share(
@@ -908,6 +1379,7 @@ def create_app(
             title=payload.title.strip(),
             subject=payload.subject,
             messages=payload.messages,
+            user_id=user.user_id,
         )
         return ShareResponse(**saved)
 
@@ -920,7 +1392,10 @@ def create_app(
         return ShareResponse(**saved)
 
     @app.post("/flashcards", response_model=FlashcardsResponse)
-    async def create_flashcards(payload: FlashcardsRequest) -> FlashcardsResponse:
+    async def create_flashcards(
+        payload: FlashcardsRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> FlashcardsResponse:
         store: SQLiteStore = app.state.store
         indexer: HybridIndexer = app.state.indexer
         reranker: CrossEncoderReranker = app.state.reranker
@@ -940,8 +1415,71 @@ def create_app(
             provider=payload.provider,
             fast_full_doc_max_pages=cfg_state.fast_full_doc_max_pages,
             fast_full_doc_max_chars=cfg_state.fast_full_doc_max_chars,
+            user_id=user.user_id,
         )
         return FlashcardsResponse(**result)
+
+    @app.get("/flashcards/decks")
+    async def list_flashcard_decks(
+        user: AuthUser = Depends(get_current_user),
+    ) -> List[Dict[str, Any]]:
+        store: SQLiteStore = app.state.store
+        return store.list_flashcard_decks(user.user_id)
+
+    @app.post("/study-activity")
+    async def record_study_activity(
+        payload: StudyActivityRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        return store.log_study_activity(
+            user_id=user.user_id,
+            activity_type=payload.activity_type,
+            subject=payload.subject,
+            topic=payload.topic,
+            score=payload.score,
+            metadata=payload.metadata,
+        )
+
+    @app.post("/feedback")
+    async def submit_feedback(
+        payload: FeedbackRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        return store.log_feedback(
+            user_id=user.user_id,
+            conversation_id=payload.conversation_id,
+            message_id=payload.message_id,
+            query=payload.query,
+            retrieved_chunks=payload.retrieved_chunks,
+            answer=payload.answer,
+            rating=payload.rating,
+            citation_confidence=payload.citation_confidence,
+            grounded=payload.grounded,
+        )
+
+    @app.get("/feedback")
+    async def list_user_feedback(
+        user: AuthUser = Depends(get_current_user),
+    ) -> List[Dict[str, Any]]:
+        store: SQLiteStore = app.state.store
+        return store.list_feedback(user.user_id)
+
+    @app.get("/dashboard")
+    async def get_dashboard(
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        summary = store.get_dashboard_summary(user.user_id)
+        return {
+            "user": {
+                "user_id": user.user_id,
+                "email": user.email,
+                "display_name": user.display_name,
+            },
+            **summary,
+        }
 
     @app.get("/health", response_model=HealthResponse)
     async def health_check() -> HealthResponse:

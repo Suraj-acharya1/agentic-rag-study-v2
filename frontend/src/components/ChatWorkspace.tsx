@@ -14,10 +14,13 @@ import {
   FolderOpen,
   Layers,
   Link2,
+  Menu,
   PanelLeftOpen,
   Printer,
   Share2,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
 } from "lucide-react";
 import { Composer } from "@/components/Composer";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
@@ -35,6 +38,7 @@ import type {
 interface ChatWorkspaceProps {
   sidebarCollapsed: boolean;
   onExpandSidebar: () => void;
+  onOpenMobileDrawer: () => void;
   messages: ChatMessage[];
   input: string;
   onInputChange: (next: string) => void;
@@ -65,6 +69,11 @@ interface ChatWorkspaceProps {
   onMakeFlashcards: (topic?: string, citations?: CitationItem[]) => void;
   savedCitations: SavedCitation[];
   onToggleBookmark: (citation: CitationItem, query?: string) => void;
+  onFeedback: (
+    message: ChatMessage,
+    prevUserQuery: string | undefined,
+    rating: 1 | -1
+  ) => void;
   toast: ToastNotification | null;
 }
 
@@ -314,6 +323,7 @@ function SourcesCollapseBar({
 export function ChatWorkspace({
   sidebarCollapsed,
   onExpandSidebar,
+  onOpenMobileDrawer,
   messages,
   input,
   onInputChange,
@@ -344,6 +354,7 @@ export function ChatWorkspace({
   onMakeFlashcards,
   savedCitations,
   onToggleBookmark,
+  onFeedback,
   toast,
 }: ChatWorkspaceProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -401,14 +412,22 @@ export function ChatWorkspace({
   return (
     <main className="relative flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
       {/* Top Floating Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between px-4">
-        <div className="flex items-center gap-2">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 px-3 sm:px-4">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={onOpenMobileDrawer}
+            aria-label="Open menu"
+            className="rounded-lg p-2 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] md:hidden cursor-pointer"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
           {sidebarCollapsed && (
             <button
               type="button"
               onClick={onExpandSidebar}
               title="Expand sidebar"
-              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              className="hidden md:inline-flex rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <PanelLeftOpen className="h-4 w-4" />
             </button>
@@ -700,16 +719,44 @@ export function ChatWorkspace({
                               {msg.model || ""}
                             </span>
                           )}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onMakeFlashcards(prevUserMsg, msg.citations)
-                            }
-                            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2.5 py-1 text-xs font-medium text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
-                          >
-                            <Layers className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
-                            <span>Make Flashcards</span>
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onFeedback(msg, prevUserMsg, 1)}
+                              aria-label="Thumbs up"
+                              title="Helpful grounded answer"
+                              className={`rounded-full border p-1.5 transition-colors cursor-pointer ${
+                                msg.rating === 1
+                                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-500"
+                                  : "border-[var(--border-pill)] bg-[var(--bg-pill)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              <ThumbsUp className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onFeedback(msg, prevUserMsg, -1)}
+                              aria-label="Thumbs down"
+                              title="Needs improvement"
+                              className={`rounded-full border p-1.5 transition-colors cursor-pointer ${
+                                msg.rating === -1
+                                  ? "border-rose-500/50 bg-rose-500/15 text-rose-500"
+                                  : "border-[var(--border-pill)] bg-[var(--bg-pill)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              <ThumbsDown className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onMakeFlashcards(prevUserMsg, msg.citations)
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2.5 py-1 text-xs font-medium text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
+                            >
+                              <Layers className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
+                              <span>Make Flashcards</span>
+                            </button>
+                          </div>
                         </div>
                       </div>
                     )}

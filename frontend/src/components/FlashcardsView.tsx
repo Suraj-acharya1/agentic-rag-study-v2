@@ -9,6 +9,7 @@ import {
   GitBranch,
   Layers,
   Loader2,
+  Menu,
   PanelLeftOpen,
   RotateCcw,
   Sparkles,
@@ -23,6 +24,7 @@ import type {
 interface FlashcardsViewProps {
   sidebarCollapsed: boolean;
   onExpandSidebar: () => void;
+  onOpenMobileDrawer: () => void;
   subjects: string[];
   documents: DocumentItem[];
   activeSubject: string | null;
@@ -39,6 +41,7 @@ interface FlashcardsViewProps {
   onGenerate: () => void;
   onBackToChat: () => void;
   onOpenPdfTarget: (target: ActivePdfTarget) => void;
+  onRateCard?: (card: FlashcardItem, status: "got_it" | "review_again") => void;
 }
 
 const DIFFICULTY_BADGES: Record<string, string> = {
@@ -50,6 +53,7 @@ const DIFFICULTY_BADGES: Record<string, string> = {
 export function FlashcardsView({
   sidebarCollapsed,
   onExpandSidebar,
+  onOpenMobileDrawer,
   subjects,
   documents,
   cards,
@@ -65,6 +69,7 @@ export function FlashcardsView({
   onGenerate,
   onBackToChat,
   onOpenPdfTarget,
+  onRateCard,
 }: FlashcardsViewProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
@@ -125,6 +130,7 @@ export function FlashcardsView({
   const markCard = (status: "got_it" | "review_again") => {
     if (!activeCard) return;
     setStatuses((prev) => ({ ...prev, [activeCard.id]: status }));
+    onRateCard?.(activeCard, status);
     if (currentIndex < cards.length - 1) {
       setFlipped(false);
       setCurrentIndex((prev) => prev + 1);
@@ -134,14 +140,22 @@ export function FlashcardsView({
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)] overflow-hidden">
       {/* Header */}
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
-        <div className="flex items-center gap-2.5">
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3 sm:px-4">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenMobileDrawer}
+            aria-label="Open menu"
+            className="rounded-lg p-2 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] md:hidden cursor-pointer"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
           {sidebarCollapsed && (
             <button
               type="button"
               onClick={onExpandSidebar}
               title="Expand sidebar"
-              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="hidden md:inline-flex rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <PanelLeftOpen className="h-4 w-4" />
             </button>

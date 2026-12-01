@@ -26,12 +26,20 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-m3"
 
     data_dir: Path = BACKEND_DIR / "data"
+    database_url: Optional[str] = None
     qdrant_mode: str = "local"  # local | cloud
     qdrant_path: Optional[Path] = None
     qdrant_url: Optional[str] = None
     qdrant_api_key: Optional[str] = None
     sqlite_path: Optional[Path] = None
     pdf_storage_dir: Optional[Path] = None
+
+    auth_required: bool = True
+    jwt_secret: Optional[str] = None
+    jwt_expire_hours: int = 24
+    jwt_remember_days: int = 30
+    rate_limit_default: str = "120/minute"
+    rate_limit_auth: str = "20/minute"
 
     qdrant_collection: str = "rag_child_chunks"
     parent_chunk_tokens: int = 1100

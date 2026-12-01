@@ -79,6 +79,7 @@ class PagePinnedChunker:
         self,
         doc_id: str,
         pages: Sequence[ParsedPage],
+        user_id: str = "default",
     ) -> ChunkingResult:
         all_parents: list[ParentChunkRecord] = []
         all_children: list[ChildChunkRecord] = []
@@ -115,6 +116,7 @@ class PagePinnedChunker:
                     heading=heading,
                     content=parent_content,
                     token_count=self.count_tokens(parent_content),
+                    user_id=user_id,
                 )
                 all_parents.append(parent_record)
 
@@ -135,6 +137,7 @@ class PagePinnedChunker:
                         heading=heading,
                         content=child_content,
                         token_count=self.count_tokens(child_content),
+                        user_id=user_id,
                     )
                     all_children.append(child_record)
 

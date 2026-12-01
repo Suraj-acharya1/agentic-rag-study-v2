@@ -287,7 +287,7 @@ export function Composer({
             {/* Floating Rearranged RAG Controls Popover */}
             {menuOpen && (
               <div
-                className={`absolute left-0 z-40 w-[320px] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 ${
+                className={`absolute left-0 z-40 w-[min(320px,calc(100vw-24px))] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 ${
                   menuDirection === "down" ? "top-11" : "bottom-11"
                 }`}
                 style={{ boxShadow: "var(--shadow-popover)" }}
@@ -524,7 +524,7 @@ export function Composer({
       </div>
 
       {/* Study Chat | ELI5 | Exam Prep pill tabs directly under the composer */}
-      <div className="mt-2.5 flex items-center justify-center gap-2">
+      <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
         {(
           [
             { id: "study", label: "Study Chat", icon: Layers },

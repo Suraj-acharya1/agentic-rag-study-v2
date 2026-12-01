@@ -79,22 +79,23 @@ async def generate_flashcards_and_links(
     provider: Optional[ProviderPreference] = None,
     fast_full_doc_max_pages: int = 20,
     fast_full_doc_max_chars: int = 48000,
+    user_id: Optional[str] = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """
     Generate grounded study flashcards and cross-page/cross-PDF topic links
-    using the 20-page Fast Full-Doc path or Hybrid+Rerank retrieval.
+    using the 20-page Fast Full-Doc path or Hybrid+Rerank retrieval, strictly scoped by user_id.
     """
     clean_subject = (subject or "").strip()
     scoped_subject = (
         None if not clean_subject or clean_subject.lower() == "all" else clean_subject
     )
 
-    all_docs = sqlite_store.list_documents(subject=scoped_subject)
+    all_docs = sqlite_store.list_documents(subject=scoped_subject, user_id=user_id)
     doc_id_set = {d for d in doc_ids if d}
     if doc_id_set:
-        # When explicit doc_ids are given, match across all docs in case subject was "all"
+        # When explicit doc_ids are given, match across user's docs only
         scoped_docs: list[DocumentRecord] = [
-            d for d in sqlite_store.list_documents() if d.doc_id in doc_id_set
+            d for d in sqlite_store.list_documents(user_id=user_id) if d.doc_id in doc_id_set
         ]
     else:
         scoped_docs = all_docs
@@ -110,9 +111,13 @@ async def generate_flashcards_and_links(
         if doc_id_set:
             for did in doc_ids:
                 if did in doc_id_set:
-                    parents.extend(sqlite_store.list_parent_chunks(doc_id=did))
+                    parents.extend(
+                        sqlite_store.list_parent_chunks(doc_id=did, user_id=user_id)
+                    )
         else:
-            parents = sqlite_store.list_parent_chunks(subject=scoped_subject)
+            parents = sqlite_store.list_parent_chunks(
+                subject=scoped_subject, user_id=user_id
+            )
 
         total_chars = 0
         for p in parents:
@@ -147,14 +152,22 @@ async def generate_flashcards_and_links(
         if doc_id_set:
             for did in doc_ids:
                 for hit in indexer.search(
-                    query=search_query, subject=None, doc_id=did, top_k=15
+                    query=search_query,
+                    subject=None,
+                    doc_id=did,
+                    top_k=15,
+                    user_id=user_id,
                 ):
                     existing = merged.get(hit.child_id)
                     if existing is None or hit.rrf_score > existing.rrf_score:
                         merged[hit.child_id] = hit
         else:
             for hit in indexer.search(
-                query=search_query, subject=scoped_subject, doc_id=None, top_k=15
+                query=search_query,
+                subject=scoped_subject,
+                doc_id=None,
+                top_k=15,
+                user_id=user_id,
             ):
                 merged[hit.child_id] = hit
 
@@ -166,6 +179,7 @@ async def generate_flashcards_and_links(
             candidates=candidates,
             top_k=10,
             max_candidates=15,
+            user_id=user_id,
         )
 
     if not passages:
@@ -281,6 +295,15 @@ async def generate_flashcards_and_links(
                 "to_doc_id": to_src.doc_id,
                 "explanation": explanation,
             }
+        )
+
+    if user_id and (cards or topic_links):
+        sqlite_store.save_flashcard_deck(
+            user_id=user_id,
+            subject=scoped_subject,
+            topic=topic,
+            cards=cards,
+            topic_links=topic_links,
         )
 
     return {"cards": cards, "topic_links": topic_links}

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -134,13 +134,37 @@ export function PdfArtifactPanel({
     ? `${API_BASE_URL}/pdf/${encodeURIComponent(effectiveTarget.doc_id)}`
     : null;
   const iframeSrc = fileUrl && isPdf ? `${fileUrl}#page=${pageNumber}` : fileUrl;
+  const touchStartY = useRef<number | null>(null);
   const currentExtractedPage =
     extractedPages.find((p) => p.page_number === pageNumber) ||
     extractedPages[0] ||
     null;
 
   return (
-    <aside className="no-print flex h-full w-[44%] min-w-[360px] max-w-[680px] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+    <>
+      <div
+        onClick={onClose}
+        aria-hidden="true"
+        className="no-print fixed inset-0 z-40 bg-black/55 backdrop-blur-[1px] md:hidden"
+      />
+      <aside className="no-print fixed inset-x-0 bottom-0 top-10 z-50 flex flex-col rounded-t-3xl border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] shadow-2xl md:static md:inset-auto md:z-auto md:h-full md:w-[44%] md:min-w-[360px] md:max-w-[680px] md:shrink-0 md:rounded-none md:border-t-0 md:border-l md:shadow-none">
+        {/* Mobile bottom-sheet swipe handle */}
+        <div
+          onTouchStart={(e) => {
+            touchStartY.current = e.touches[0]?.clientY ?? null;
+          }}
+          onTouchEnd={(e) => {
+            if (touchStartY.current === null) return;
+            const endY = e.changedTouches[0]?.clientY ?? touchStartY.current;
+            if (endY - touchStartY.current > 70) {
+              onClose();
+            }
+            touchStartY.current = null;
+          }}
+          className="flex justify-center pt-2 pb-1 md:hidden"
+        >
+          <span className="h-1 w-10 rounded-full bg-[var(--border-pill)]" />
+        </div>
       {/* Header with Document Switcher */}
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -313,6 +337,7 @@ export function PdfArtifactPanel({
           </div>
         )}
       </div>
-    </aside>
+      </aside>
+    </>
   );
 }

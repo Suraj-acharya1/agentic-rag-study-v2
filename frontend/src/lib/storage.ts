@@ -1,13 +1,16 @@
 import type {
+  AuthUser,
   ChatThread,
   SavedCitation,
   UserPreferences,
 } from "@/types/rag";
 
-const CHATS_KEY = "studyrag_chats_v1";
-const SUBJECTS_KEY = "studyrag_custom_subjects_v1";
-const PINNED_SUBJECTS_KEY = "studyrag_pinned_subjects_v1";
-const CITATIONS_KEY = "studyrag_saved_citations_v1";
+const TOKEN_KEY = "studyrag_auth_token_v2";
+const USER_KEY = "studyrag_auth_user_v2";
+const CHATS_PREFIX = "studyrag_chats_v2";
+const SUBJECTS_PREFIX = "studyrag_custom_subjects_v2";
+const PINNED_SUBJECTS_PREFIX = "studyrag_pinned_subjects_v2";
+const CITATIONS_PREFIX = "studyrag_saved_citations_v2";
 const PREFS_KEY = "studyrag_prefs_v1";
 
 export const DEFAULT_PREFERENCES: UserPreferences = {
@@ -39,36 +42,104 @@ function writeJson<T>(key: string, value: T): void {
   }
 }
 
-export function loadChats(): ChatThread[] {
-  return readJson<ChatThread[]>(CHATS_KEY, []);
+function scopedKey(prefix: string, userId?: string | null): string {
+  return `${prefix}_${userId || "anon"}`;
 }
 
-export function saveChats(chats: ChatThread[]): void {
-  writeJson(CHATS_KEY, chats);
+export function saveAuthSession(
+  token: string,
+  user: AuthUser,
+  rememberMe: boolean
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    const primary = rememberMe ? window.localStorage : window.sessionStorage;
+    const secondary = rememberMe ? window.sessionStorage : window.localStorage;
+    secondary.removeItem(TOKEN_KEY);
+    secondary.removeItem(USER_KEY);
+    primary.setItem(TOKEN_KEY, token);
+    primary.setItem(USER_KEY, JSON.stringify(user));
+  } catch {
+    // ignore storage errors
+  }
 }
 
-export function loadCustomSubjects(): string[] {
-  return readJson<string[]>(SUBJECTS_KEY, []);
+export function loadAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return (
+      window.sessionStorage.getItem(TOKEN_KEY) ||
+      window.localStorage.getItem(TOKEN_KEY)
+    );
+  } catch {
+    return null;
+  }
 }
 
-export function saveCustomSubjects(subjects: string[]): void {
-  writeJson(SUBJECTS_KEY, subjects);
+export function loadStoredAuthUser(): AuthUser | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw =
+      window.sessionStorage.getItem(USER_KEY) ||
+      window.localStorage.getItem(USER_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as AuthUser;
+  } catch {
+    return null;
+  }
 }
 
-export function loadPinnedSubjects(): string[] {
-  return readJson<string[]>(PINNED_SUBJECTS_KEY, []);
+export function clearAuthSession(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(TOKEN_KEY);
+    window.localStorage.removeItem(USER_KEY);
+    window.sessionStorage.removeItem(TOKEN_KEY);
+    window.sessionStorage.removeItem(USER_KEY);
+  } catch {
+    // ignore
+  }
 }
 
-export function savePinnedSubjects(subjects: string[]): void {
-  writeJson(PINNED_SUBJECTS_KEY, subjects);
+export function loadChats(userId?: string | null): ChatThread[] {
+  return readJson<ChatThread[]>(scopedKey(CHATS_PREFIX, userId), []);
 }
 
-export function loadSavedCitations(): SavedCitation[] {
-  return readJson<SavedCitation[]>(CITATIONS_KEY, []);
+export function saveChats(chats: ChatThread[], userId?: string | null): void {
+  writeJson(scopedKey(CHATS_PREFIX, userId), chats);
 }
 
-export function saveSavedCitations(citations: SavedCitation[]): void {
-  writeJson(CITATIONS_KEY, citations);
+export function loadCustomSubjects(userId?: string | null): string[] {
+  return readJson<string[]>(scopedKey(SUBJECTS_PREFIX, userId), []);
+}
+
+export function saveCustomSubjects(
+  subjects: string[],
+  userId?: string | null
+): void {
+  writeJson(scopedKey(SUBJECTS_PREFIX, userId), subjects);
+}
+
+export function loadPinnedSubjects(userId?: string | null): string[] {
+  return readJson<string[]>(scopedKey(PINNED_SUBJECTS_PREFIX, userId), []);
+}
+
+export function savePinnedSubjects(
+  subjects: string[],
+  userId?: string | null
+): void {
+  writeJson(scopedKey(PINNED_SUBJECTS_PREFIX, userId), subjects);
+}
+
+export function loadSavedCitations(userId?: string | null): SavedCitation[] {
+  return readJson<SavedCitation[]>(scopedKey(CITATIONS_PREFIX, userId), []);
+}
+
+export function saveSavedCitations(
+  citations: SavedCitation[],
+  userId?: string | null
+): void {
+  writeJson(scopedKey(CITATIONS_PREFIX, userId), citations);
 }
 
 export function loadPreferences(): UserPreferences {

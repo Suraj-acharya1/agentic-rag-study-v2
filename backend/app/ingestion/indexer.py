@@ -557,37 +557,48 @@ class HybridIndexer:
         except Exception:
             pass
 
-    def delete_document(self, doc_id: str) -> None:
-        """Delete all indexed points belonging to `doc_id` from Qdrant."""
+    def delete_document(
+        self,
+        doc_id: str,
+        user_id: Optional[str] = None,
+    ) -> None:
+        """Delete all indexed points belonging to `doc_id` (scoped to `user_id` when given)."""
         if not self.client.collection_exists(self.collection_name):
             return
+        must_conditions = [FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+        if user_id:
+            must_conditions.append(
+                FieldCondition(key="user_id", match=MatchValue(value=user_id))
+            )
         self.client.delete(
             collection_name=self.collection_name,
-            points_selector=FilterSelector(
-                filter=Filter(
-                    must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
-                )
-            ),
+            points_selector=FilterSelector(filter=Filter(must=must_conditions)),
             wait=True,
         )
 
-    def rename_subject(self, old_subject: str, new_subject: str) -> None:
-        """Update the `subject` payload field for all Qdrant points matching `old_subject`."""
+    def rename_subject(
+        self,
+        old_subject: str,
+        new_subject: str,
+        user_id: Optional[str] = None,
+    ) -> None:
+        """Update the `subject` payload field for Qdrant points matching `old_subject` and `user_id`."""
         if not self.client.collection_exists(self.collection_name):
             return
+        must_conditions = [
+            FieldCondition(
+                key="subject",
+                match=MatchValue(value=old_subject),
+            )
+        ]
+        if user_id:
+            must_conditions.append(
+                FieldCondition(key="user_id", match=MatchValue(value=user_id))
+            )
         self.client.set_payload(
             collection_name=self.collection_name,
             payload={"subject": new_subject},
-            points=FilterSelector(
-                filter=Filter(
-                    must=[
-                        FieldCondition(
-                            key="subject",
-                            match=MatchValue(value=old_subject),
-                        )
-                    ]
-                )
-            ),
+            points=FilterSelector(filter=Filter(must=must_conditions)),
             wait=True,
         )
 
@@ -595,7 +606,7 @@ class HybridIndexer:
         """Ensure keyword payload indexes exist in Qdrant Cloud for filtered queries/deletes."""
         if self.qdrant_mode != "cloud" or self._payload_indexes_ensured:
             return
-        for field_name in ("doc_id", "subject"):
+        for field_name in ("doc_id", "subject", "user_id"):
             try:
                 self.client.create_payload_index(
                     collection_name=self.collection_name,
@@ -632,8 +643,12 @@ class HybridIndexer:
         self._payload_indexes_ensured = False
         self._ensure_payload_indexes()
 
-    def index_children(self, children: Sequence[ChildChunkRecord]) -> int:
-        """Embed and upsert child chunks into local embedded Qdrant."""
+    def index_children(
+        self,
+        children: Sequence[ChildChunkRecord],
+        user_id: Optional[str] = None,
+    ) -> int:
+        """Embed and upsert child chunks into local/cloud Qdrant tagged with user_id."""
         if not children:
             return 0
 
@@ -652,6 +667,7 @@ class HybridIndexer:
                     "child_id": child.child_id,
                     "parent_id": child.parent_id,
                     "doc_id": child.doc_id,
+                    "user_id": user_id or child.user_id,
                     "subject": child.subject,
                     "file_name": child.file_name,
                     "page_number": child.page_number,
@@ -679,6 +695,7 @@ class HybridIndexer:
         subject: Optional[str] = None,
         doc_id: Optional[str] = None,
         top_k: int = 5,
+        user_id: Optional[str] = None,
     ) -> list[HybridSearchResult]:
         """Run hybrid dense + BM25 search with Reciprocal Rank Fusion and parent hydration."""
         clean_query = query.strip()
@@ -691,12 +708,14 @@ class HybridIndexer:
             subject=subject,
             doc_id=doc_id,
             limit=candidate_limit,
+            user_id=user_id,
         )
         bm25_hits, chunk_lookup = self._bm25_search(
             query=clean_query,
             subject=subject,
             doc_id=doc_id,
             limit=candidate_limit,
+            user_id=user_id,
         )
 
         if not dense_hits and not bm25_hits:
@@ -731,7 +750,9 @@ class HybridIndexer:
             elif cid in dense_meta:
                 parent_ids.append(str(dense_meta[cid][2]["parent_id"]))
 
-        parent_map = self.sqlite_store.get_parent_chunks_by_ids(parent_ids)
+        parent_map = self.sqlite_store.get_parent_chunks_by_ids(
+            parent_ids, user_id=user_id
+        )
 
         results: list[HybridSearchResult] = []
         for cid in ranked_ids:
@@ -789,11 +810,14 @@ class HybridIndexer:
         subject: Optional[str],
         doc_id: Optional[str],
         limit: int,
+        user_id: Optional[str] = None,
     ) -> list[tuple[str, float, dict]]:
         if not self.client.collection_exists(self.collection_name):
             return []
 
-        query_filter = self._build_qdrant_filter(subject=subject, doc_id=doc_id)
+        query_filter = self._build_qdrant_filter(
+            subject=subject, doc_id=doc_id, user_id=user_id
+        )
         query_vector = self.embedder.embed_query(query)
         response = self.client.query_points(
             collection_name=self.collection_name,
@@ -806,6 +830,8 @@ class HybridIndexer:
         hits: list[tuple[str, float, dict]] = []
         for point in response.points:
             payload = dict(point.payload or {})
+            if user_id and payload.get("user_id") != user_id:
+                continue
             child_id = str(payload.get("child_id") or point.id)
             hits.append((child_id, float(point.score), payload))
         return hits
@@ -816,8 +842,11 @@ class HybridIndexer:
         subject: Optional[str],
         doc_id: Optional[str],
         limit: int,
+        user_id: Optional[str] = None,
     ) -> tuple[list[tuple[str, float]], dict[str, ChildChunkRecord]]:
-        chunks = self.sqlite_store.list_child_chunks(subject=subject, doc_id=doc_id)
+        chunks = self.sqlite_store.list_child_chunks(
+            subject=subject, doc_id=doc_id, user_id=user_id
+        )
         chunk_lookup = {c.child_id: c for c in chunks}
         if not chunks:
             return [], chunk_lookup
@@ -843,8 +872,13 @@ class HybridIndexer:
     def _build_qdrant_filter(
         subject: Optional[str],
         doc_id: Optional[str],
+        user_id: Optional[str] = None,
     ) -> Optional[Filter]:
         conditions: list[FieldCondition] = []
+        if user_id:
+            conditions.append(
+                FieldCondition(key="user_id", match=MatchValue(value=user_id))
+            )
         if subject:
             conditions.append(
                 FieldCondition(key="subject", match=MatchValue(value=subject))

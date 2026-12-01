@@ -36,6 +36,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "embedding_model": "test-deterministic",
         "enable_reranker": True,
         "enable_startup_warmup": False,
+        "auth_required": False,
     }
     defaults.update(overrides)
     return Settings(**defaults)
@@ -350,9 +351,11 @@ def test_multi_format_ingestion_pptx_docx_txt_md_image(tmp_path: Path) -> None:
         # Verify per-subject counts
         subj_resp = client.get("/subjects")
         assert subj_resp.status_code == 200
-        assert subj_resp.json() == [
-            {"subject": "SEPM", "document_count": 5, "total_pages": 6}
-        ]
+        subj_list = subj_resp.json()
+        assert len(subj_list) == 1
+        assert subj_list[0]["subject"] == "SEPM"
+        assert subj_list[0]["document_count"] == 5
+        assert subj_list[0]["total_pages"] == 6
 
         # Verify PPTX slide 2 speaker notes search
         s_pptx = client.post(

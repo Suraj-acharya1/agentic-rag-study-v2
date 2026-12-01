@@ -351,6 +351,7 @@ def test_chat_sse_streaming_and_citations_end_to_end(tmp_path: Path) -> None:
         enable_reranker=True,
         llm_mode="auto",
         fast_full_doc_max_pages=0,
+        auth_required=False,
     )
     app = create_app(
         settings=settings,
@@ -459,6 +460,7 @@ def test_crag_retry_loop_and_not_found_fallback(tmp_path: Path) -> None:
         embedding_model="test-deterministic",
         llm_mode="offline",
         fast_full_doc_max_pages=0,
+        auth_required=False,
     )
     app = create_app(
         settings=settings,
@@ -519,6 +521,7 @@ def test_health_and_delete_document_cleanup(tmp_path: Path) -> None:
         llm_mode="auto",
         groq_api_key="gsk-test",
         gemini_api_key=None,
+        auth_required=False,
     )
     app = create_app(
         settings=settings,
@@ -646,6 +649,7 @@ def test_fast_full_doc_path_for_small_pdfs_and_counting_queries(tmp_path: Path) 
         pdf_storage_dir=tmp_path / "data" / "pdfs",
         embedding_model="test-deterministic",
         fast_full_doc_max_pages=15,
+        auth_required=False,
     )
     app = create_app(
         settings=settings,
@@ -770,6 +774,7 @@ def test_attached_docs_and_two_hop_cross_pdf_retrieval(tmp_path: Path) -> None:
         pdf_storage_dir=tmp_path / "data" / "pdfs",
         embedding_model="test-deterministic",
         fast_full_doc_max_pages=15,
+        auth_required=False,
     )
     app = create_app(
         settings=settings,
@@ -869,6 +874,7 @@ def test_20_page_fast_path_and_simple_query_skips_decomposer(tmp_path: Path) -> 
         sqlite_path=tmp_path / "data" / "metadata.db",
         pdf_storage_dir=tmp_path / "data" / "pdfs",
         embedding_model="test-deterministic",
+        auth_required=False,
     )
     assert settings.fast_full_doc_max_pages == 20
     assert settings.fast_full_doc_max_chars == 48000
@@ -956,6 +962,7 @@ def test_flashcards_and_topic_links_endpoint(tmp_path: Path) -> None:
         sqlite_path=tmp_path / "data" / "metadata.db",
         pdf_storage_dir=tmp_path / "data" / "pdfs",
         embedding_model="test-deterministic",
+        auth_required=False,
     )
     app = create_app(
         settings=settings,

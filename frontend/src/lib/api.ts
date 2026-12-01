@@ -1,7 +1,12 @@
+import { loadAuthToken } from "@/lib/storage";
 import type {
+  AuthSessionResponse,
+  AuthUser,
   ChatHistoryItem,
   ChatMessage,
+  ChatThread,
   CitationItem,
+  DashboardSummary,
   DocumentItem,
   DocumentPagesResponse,
   FlashcardsResponse,
@@ -24,8 +29,43 @@ export const API_BASE_URL = (
 export const ACCEPTED_UPLOAD_EXTENSIONS =
   ".pdf,.pptx,.docx,.txt,.md,.png,.jpg,.jpeg,.webp,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,image/png,image/jpeg,image/webp";
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export function getPdfUrl(docId: string): string {
   return `${API_BASE_URL}/pdf/${encodeURIComponent(docId)}`;
+}
+
+function buildAuthHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  const token = loadAuthToken();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  return headers;
+}
+
+async function apiFetch(
+  url: string,
+  init: RequestInit = {},
+  options: { skipUnauthorizedCallback?: boolean } = {}
+): Promise<Response> {
+  const res = await fetch(url, {
+    ...init,
+    credentials: "include",
+    headers: buildAuthHeaders(init.headers),
+  });
+  if (
+    res.status === 401 &&
+    !options.skipUnauthorizedCallback &&
+    unauthorizedHandler
+  ) {
+    unauthorizedHandler();
+  }
+  return res;
 }
 
 async function parseErrorDetail(res: Response): Promise<string> {
@@ -38,8 +78,70 @@ async function parseErrorDetail(res: Response): Promise<string> {
   return `HTTP ${res.status} ${res.statusText}`.trim();
 }
 
+// ── Authentication ────────────────────────────────────────────────────────────
+
+export async function signup(params: {
+  email: string;
+  password: string;
+  remember_me: boolean;
+}): Promise<AuthSessionResponse> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/auth/signup`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    },
+    { skipUnauthorizedCallback: true }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function login(params: {
+  email: string;
+  password: string;
+  remember_me: boolean;
+}): Promise<AuthSessionResponse> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/auth/login`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    },
+    { skipUnauthorizedCallback: true }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function logout(): Promise<void> {
+  await apiFetch(
+    `${API_BASE_URL}/auth/logout`,
+    { method: "POST" },
+    { skipUnauthorizedCallback: true }
+  ).catch(() => undefined);
+}
+
+export async function fetchMe(): Promise<AuthUser> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/auth/me`,
+    { cache: "no-store" },
+    { skipUnauthorizedCallback: true }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+// ── Core Health & Documents ───────────────────────────────────────────────────
+
 export async function fetchHealth(): Promise<HealthResponse> {
-  const res = await fetch(`${API_BASE_URL}/health`, { cache: "no-store" });
+  const res = await apiFetch(
+    `${API_BASE_URL}/health`,
+    { cache: "no-store" },
+    { skipUnauthorizedCallback: true }
+  );
   if (!res.ok) throw new Error(await parseErrorDetail(res));
   return res.json();
 }
@@ -49,21 +151,42 @@ export async function fetchDocuments(subject?: string): Promise<DocumentItem[]> 
   if (subject) {
     url.searchParams.set("subject", subject);
   }
-  const res = await fetch(url.toString(), { cache: "no-store" });
+  const res = await apiFetch(url.toString(), { cache: "no-store" });
   if (!res.ok) throw new Error(await parseErrorDetail(res));
   return res.json();
 }
 
 export async function fetchSubjects(): Promise<SubjectCountItem[]> {
-  const res = await fetch(`${API_BASE_URL}/subjects`, { cache: "no-store" });
+  const res = await apiFetch(`${API_BASE_URL}/subjects`, { cache: "no-store" });
   if (!res.ok) throw new Error(await parseErrorDetail(res));
   return res.json();
+}
+
+export async function createSubjectFolder(
+  name: string,
+  pinned = false
+): Promise<SubjectCountItem> {
+  const res = await apiFetch(`${API_BASE_URL}/subjects`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, pinned }),
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function deleteSubjectFolder(name: string): Promise<void> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/subjects/${encodeURIComponent(name)}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
 }
 
 export async function fetchDocumentPages(
   docId: string
 ): Promise<DocumentPagesResponse> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/documents/${encodeURIComponent(docId)}/pages`,
     { cache: "no-store" }
   );
@@ -79,7 +202,7 @@ export async function uploadPdf(
   formData.append("file", file);
   formData.append("subject", subject);
 
-  const res = await fetch(`${API_BASE_URL}/upload`, {
+  const res = await apiFetch(`${API_BASE_URL}/upload`, {
     method: "POST",
     body: formData,
   });
@@ -96,7 +219,7 @@ export async function enqueueUpload(
   formData.append("subject", subject);
   formData.append("background", "true");
 
-  const res = await fetch(`${API_BASE_URL}/upload`, {
+  const res = await apiFetch(`${API_BASE_URL}/upload`, {
     method: "POST",
     body: formData,
   });
@@ -107,7 +230,7 @@ export async function enqueueUpload(
 export async function fetchUploadStatus(
   jobId: string
 ): Promise<UploadJobStatus> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/upload/status/${encodeURIComponent(jobId)}`,
     { cache: "no-store" }
   );
@@ -126,7 +249,7 @@ export async function watchUploadJob(
 
   let latest: UploadJobStatus | null = null;
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `${API_BASE_URL}/upload/events/${encodeURIComponent(jobId)}`,
       { cache: "no-store" }
     );
@@ -174,7 +297,6 @@ export async function watchUploadJob(
     // Fall back to polling below
   }
 
-  // Polling fallback
   while (true) {
     const status = await fetchUploadStatus(jobId);
     onUpdate(status);
@@ -186,7 +308,7 @@ export async function watchUploadJob(
 }
 
 export async function deleteDocument(docId: string): Promise<void> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/documents/${encodeURIComponent(docId)}`,
     { method: "DELETE" }
   );
@@ -202,7 +324,7 @@ export async function renameSubject(
   new_subject: string;
   updated_documents: number;
 }> {
-  const res = await fetch(`${API_BASE_URL}/subjects/rename`, {
+  const res = await apiFetch(`${API_BASE_URL}/subjects/rename`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -220,7 +342,7 @@ export async function searchTest(params: {
   doc_id?: string | null;
   top_k?: number;
 }): Promise<SearchTestResponse> {
-  const res = await fetch(`${API_BASE_URL}/search-test`, {
+  const res = await apiFetch(`${API_BASE_URL}/search-test`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -234,9 +356,48 @@ export async function searchTest(params: {
   return res.json();
 }
 
+// ── Conversations & Chat ──────────────────────────────────────────────────────
+
+export async function fetchConversations(): Promise<ChatThread[]> {
+  const res = await apiFetch(`${API_BASE_URL}/conversations`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function patchConversation(
+  conversationId: string,
+  patch: { title?: string; pinned?: boolean }
+): Promise<ChatThread> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/conversations/${encodeURIComponent(conversationId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function deleteConversationApi(
+  conversationId: string
+): Promise<void> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/conversations/${encodeURIComponent(conversationId)}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok && res.status !== 404) {
+    throw new Error(await parseErrorDetail(res));
+  }
+}
+
 export interface StreamChatParams {
   message: string;
   history?: ChatHistoryItem[];
+  conversation_id?: string;
   subject?: string | null;
   doc_id?: string | null;
   attached_doc_ids?: string[];
@@ -264,12 +425,13 @@ export async function streamChat(
   handlers: StreamChatHandlers,
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(`${API_BASE_URL}/chat`, {
+  const res = await apiFetch(`${API_BASE_URL}/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       message: params.message,
       history: (params.history ?? []).slice(-6),
+      conversation_id: params.conversation_id || null,
       subject: params.subject || null,
       doc_id: params.doc_id || null,
       attached_doc_ids: params.attached_doc_ids ?? [],
@@ -339,6 +501,8 @@ export async function streamChat(
   }
 }
 
+// ── Flashcards, Dashboard, Study Activity & Feedback ──────────────────────────
+
 export async function generateFlashcards(params: {
   subject?: string | null;
   doc_ids?: string[];
@@ -347,7 +511,7 @@ export async function generateFlashcards(params: {
   mode?: LLMMode;
   provider?: ProviderPreference;
 }): Promise<FlashcardsResponse> {
-  const res = await fetch(`${API_BASE_URL}/flashcards`, {
+  const res = await apiFetch(`${API_BASE_URL}/flashcards`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -363,12 +527,64 @@ export async function generateFlashcards(params: {
   return res.json();
 }
 
+export async function fetchDashboard(): Promise<DashboardSummary> {
+  const res = await apiFetch(`${API_BASE_URL}/dashboard`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function recordStudyActivity(params: {
+  activity_type:
+    | "flashcard_got_it"
+    | "flashcard_review_again"
+    | "quiz"
+    | "chat"
+    | "upload";
+  subject?: string | null;
+  topic?: string | null;
+  score?: number | null;
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  const res = await apiFetch(`${API_BASE_URL}/study-activity`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      activity_type: params.activity_type,
+      subject: params.subject || null,
+      topic: params.topic || null,
+      score: params.score ?? null,
+      metadata: params.metadata ?? {},
+    }),
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+}
+
+export async function submitFeedback(params: {
+  conversation_id?: string | null;
+  message_id?: string | null;
+  query: string;
+  retrieved_chunks: Array<Record<string, unknown>>;
+  answer: string;
+  rating: 1 | -1;
+  citation_confidence?: number | null;
+  grounded: boolean;
+}): Promise<void> {
+  const res = await apiFetch(`${API_BASE_URL}/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+}
+
 export async function createShare(payload: {
   title: string;
   subject: string | null;
   messages: ChatMessage[];
 }): Promise<SharePayload> {
-  const res = await fetch(`${API_BASE_URL}/shares`, {
+  const res = await apiFetch(`${API_BASE_URL}/shares`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -378,9 +594,10 @@ export async function createShare(payload: {
 }
 
 export async function fetchShare(shareId: string): Promise<SharePayload> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/shares/${encodeURIComponent(shareId)}`,
-    { cache: "no-store" }
+    { cache: "no-store" },
+    { skipUnauthorizedCallback: true }
   );
   if (!res.ok) throw new Error(await parseErrorDetail(res));
   return res.json();

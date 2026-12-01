@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Inter, JetBrains_Mono, Newsreader } from "next/font/google";
 import "katex/dist/katex.min.css";
 import "./globals.css";
@@ -20,10 +20,31 @@ const jetbrainsMono = JetBrains_Mono({
   subsets: ["latin"],
 });
 
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 5,
+  viewportFit: "cover",
+  themeColor: [
+    { media: "(prefers-color-scheme: dark)", color: "#0e0e10" },
+    { media: "(prefers-color-scheme: light)", color: "#f8f9fb" },
+  ],
+};
+
 export const metadata: Metadata = {
-  title: "StudyRAG · Multi-Subject Agentic PDF Workspace",
+  title: "StudyRAG · Multi-Subject Agentic Study Workspace",
   description:
-    "Gemini-inspired dark-mode Agentic RAG workspace with page-level PDF citations and hybrid search.",
+    "Multi-subject Agentic RAG study workspace with grounded page-level citations, flashcards, and student analytics.",
+  manifest: "/manifest.json",
+  appleWebApp: {
+    capable: true,
+    title: "StudyRAG",
+    statusBarStyle: "black-translucent",
+  },
+  icons: {
+    icon: "/icons/icon-192.svg",
+    apple: "/icons/icon-192.svg",
+  },
 };
 
 export default function RootLayout({
@@ -38,7 +59,7 @@ export default function RootLayout({
       className={`${inter.variable} ${newsreader.variable} ${jetbrainsMono.variable}`}
       suppressHydrationWarning
     >
-      <body className="antialiased selection:bg-[#3B82F6]/30 selection:text-white">
+      <body className="antialiased overflow-x-hidden selection:bg-[#3B82F6]/30 selection:text-white">
         {children}
       </body>
     </html>

@@ -1,32 +1,49 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FileText, FolderUp, Image as ImageIcon, X } from "lucide-react";
+import { FileText, FolderUp, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { Sidebar, type WorkspaceModalKind } from "@/components/Sidebar";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
+import { DashboardView } from "@/components/DashboardView";
 import { FlashcardsView } from "@/components/FlashcardsView";
+import { LoginView } from "@/components/LoginView";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { PdfArtifactPanel } from "@/components/PdfArtifactPanel";
 import { WorkspaceModals } from "@/components/WorkspaceModals";
 import {
   createShare,
+  createSubjectFolder,
+  deleteConversationApi,
   deleteDocument,
+  deleteSubjectFolder,
   enqueueUpload,
+  fetchConversations,
+  fetchDashboard,
   fetchDocuments,
   fetchHealth,
+  fetchMe,
   fetchShare,
   generateFlashcards,
+  logout as apiLogout,
+  patchConversation,
+  recordStudyActivity,
   renameSubject,
+  setUnauthorizedHandler,
   streamChat,
+  submitFeedback,
   watchUploadJob,
 } from "@/lib/api";
 import {
+  clearAuthSession,
   DEFAULT_PREFERENCES,
+  loadAuthToken,
   loadChats,
   loadCustomSubjects,
   loadPinnedSubjects,
   loadPreferences,
   loadSavedCitations,
+  loadStoredAuthUser,
+  saveAuthSession,
   saveChats,
   saveCustomSubjects,
   savePinnedSubjects,
@@ -35,10 +52,13 @@ import {
 } from "@/lib/storage";
 import type {
   ActivePdfTarget,
+  AuthSessionResponse,
+  AuthUser,
   ChatHistoryItem,
   ChatMessage,
   ChatThread,
   CitationItem,
+  DashboardSummary,
   DocumentItem,
   FlashcardItem,
   HealthResponse,
@@ -82,7 +102,11 @@ function slugifyTitle(raw: string): string {
 
 export default function HomePage() {
   const [hydrated, setHydrated] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [chats, setChats] = useState<ChatThread[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [customSubjects, setCustomSubjects] = useState<string[]>([]);
@@ -93,6 +117,7 @@ export default function HomePage() {
     useState<UserPreferences>(DEFAULT_PREFERENCES);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [activeModal, setActiveModal] = useState<WorkspaceModalKind>(null);
   const [isPdfPanelOpen, setIsPdfPanelOpen] = useState(false);
@@ -108,7 +133,9 @@ export default function HomePage() {
 
   const [sharedView, setSharedView] = useState<SharePayload | null>(null);
 
-  const [activeView, setActiveView] = useState<"chat" | "flashcards">("chat");
+  const [activeView, setActiveView] = useState<
+    "dashboard" | "chat" | "flashcards"
+  >("dashboard");
   const [flashcardCards, setFlashcardCards] = useState<FlashcardItem[]>([]);
   const [flashcardLinks, setFlashcardLinks] = useState<TopicLinkItem[]>([]);
   const [flashcardGenerating, setFlashcardGenerating] = useState(false);
@@ -134,14 +161,53 @@ export default function HomePage() {
     []
   );
 
+  const resetUserState = useCallback(() => {
+    setChats([]);
+    setActiveChatId(null);
+    setCustomSubjects([]);
+    setPinnedSubjects([]);
+    setActiveSubject(null);
+    setSavedCitations([]);
+    setDocuments([]);
+    setDashboard(null);
+    setAttachedDocs([]);
+    setUploadJobs([]);
+    setActivePdfTarget(null);
+    setIsPdfPanelOpen(false);
+    setFlashcardCards([]);
+    setFlashcardLinks([]);
+  }, []);
+
   const refreshBackendData = useCallback(async () => {
     try {
-      const [docs, healthData] = await Promise.all([
+      const [docs, healthData, dashData, convData] = await Promise.all([
         fetchDocuments(),
         fetchHealth(),
+        fetchDashboard(),
+        fetchConversations(),
       ]);
       setDocuments(docs);
       setHealth(healthData);
+      setDashboard(dashData);
+      if (convData.length > 0) {
+        setChats(convData);
+      }
+      if (dashData?.subjects) {
+        setCustomSubjects((prev) => {
+          const merged = new Set(prev);
+          for (const s of dashData.subjects) {
+            merged.add(s.subject);
+          }
+          return Array.from(merged);
+        });
+        setPinnedSubjects((prev) => {
+          const merged = new Set(prev);
+          for (const s of dashData.subjects) {
+            if (s.pinned) merged.add(s.subject);
+          }
+          return Array.from(merged);
+        });
+      }
     } catch {
       try {
         const healthData = await fetchHealth();
@@ -152,17 +218,31 @@ export default function HomePage() {
     }
   }, []);
 
+  const loadUserScopedWorkspace = useCallback(
+    async (user: AuthUser) => {
+      setChats(loadChats(user.user_id));
+      setCustomSubjects(loadCustomSubjects(user.user_id));
+      setPinnedSubjects(loadPinnedSubjects(user.user_id));
+      setSavedCitations(loadSavedCitations(user.user_id));
+      await refreshBackendData();
+    },
+    [refreshBackendData]
+  );
+
   useEffect(() => {
-    const storedChats = loadChats();
-    setChats(storedChats);
-    setCustomSubjects(loadCustomSubjects());
-    setPinnedSubjects(loadPinnedSubjects());
-    setSavedCitations(loadSavedCitations());
+    setUnauthorizedHandler(() => {
+      clearAuthSession();
+      setAuthUser(null);
+      resetUserState();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [resetUserState]);
+
+  useEffect(() => {
     setPreferences(loadPreferences());
     setHydrated(true);
-    void refreshBackendData();
 
-    // Load read-only shared view if ?share=<id> or #share=<base64> is present
+    // Check read-only share URL first
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       const shareId = params.get("share");
@@ -185,7 +265,26 @@ export default function HomePage() {
         }
       }
     }
-  }, [refreshBackendData, showToast]);
+
+    const storedUser = loadStoredAuthUser();
+    const token = loadAuthToken();
+    if (storedUser && !token) {
+      // Cookie-only or stale check
+    }
+
+    fetchMe()
+      .then(async (verifiedUser) => {
+        setAuthUser(verifiedUser);
+        await loadUserScopedWorkspace(verifiedUser);
+      })
+      .catch(() => {
+        clearAuthSession();
+        setAuthUser(null);
+      })
+      .finally(() => {
+        setAuthChecking(false);
+      });
+  }, [loadUserScopedWorkspace, showToast]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -194,24 +293,24 @@ export default function HomePage() {
   }, [preferences, hydrated]);
 
   useEffect(() => {
-    if (!hydrated) return;
-    saveChats(chats);
-  }, [chats, hydrated]);
+    if (!hydrated || !authUser) return;
+    saveChats(chats, authUser.user_id);
+  }, [chats, hydrated, authUser]);
 
   useEffect(() => {
-    if (!hydrated) return;
-    saveCustomSubjects(customSubjects);
-  }, [customSubjects, hydrated]);
+    if (!hydrated || !authUser) return;
+    saveCustomSubjects(customSubjects, authUser.user_id);
+  }, [customSubjects, hydrated, authUser]);
 
   useEffect(() => {
-    if (!hydrated) return;
-    savePinnedSubjects(pinnedSubjects);
-  }, [pinnedSubjects, hydrated]);
+    if (!hydrated || !authUser) return;
+    savePinnedSubjects(pinnedSubjects, authUser.user_id);
+  }, [pinnedSubjects, hydrated, authUser]);
 
   useEffect(() => {
-    if (!hydrated) return;
-    saveSavedCitations(savedCitations);
-  }, [savedCitations, hydrated]);
+    if (!hydrated || !authUser) return;
+    saveSavedCitations(savedCitations, authUser.user_id);
+  }, [savedCitations, hydrated, authUser]);
 
   const allSubjects = useMemo(() => {
     const set = new Set<string>(customSubjects);
@@ -226,6 +325,30 @@ export default function HomePage() {
     [chats, activeChatId]
   );
 
+  const handleAuthenticated = async (
+    session: AuthSessionResponse,
+    rememberMe: boolean
+  ) => {
+    saveAuthSession(session.access_token, session.user, rememberMe);
+    resetUserState();
+    setAuthUser(session.user);
+    setActiveView("dashboard");
+    await loadUserScopedWorkspace(session.user);
+  };
+
+  const handleLogout = async () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setIsStreaming(false);
+    }
+    await apiLogout();
+    clearAuthSession();
+    setAuthUser(null);
+    resetUserState();
+    setMobileSidebarOpen(false);
+  };
+
   const handleUpdatePreferences = (patch: Partial<UserPreferences>) => {
     setPreferences((prev) => ({ ...prev, ...patch }));
   };
@@ -233,7 +356,6 @@ export default function HomePage() {
   const handleSelectSubject = useCallback(
     (nextSubject: string | null) => {
       setActiveSubject(nextSubject);
-      // Bind new chats strictly to the active subject folder without mixing threads
       if (activeChat && activeChat.subject !== nextSubject) {
         setActiveChatId(null);
       }
@@ -272,18 +394,25 @@ export default function HomePage() {
     if (activeChatId === chatId) {
       setActiveChatId(null);
     }
+    void deleteConversationApi(chatId)
+      .then(() => fetchDashboard().then(setDashboard))
+      .catch(() => undefined);
   };
 
   const handleTogglePinChat = (chatId: string) => {
+    const existing = chats.find((c) => c.id === chatId);
+    const nextPinned = !existing?.pinned;
     setChats((prev) =>
-      prev.map((c) => (c.id === chatId ? { ...c, pinned: !c.pinned } : c))
+      prev.map((c) => (c.id === chatId ? { ...c, pinned: nextPinned } : c))
     );
+    void patchConversation(chatId, { pinned: nextPinned }).catch(() => undefined);
   };
 
   const handleRenameChat = (chatId: string, nextTitle: string) => {
     setChats((prev) =>
       prev.map((c) => (c.id === chatId ? { ...c, title: nextTitle } : c))
     );
+    void patchConversation(chatId, { title: nextTitle }).catch(() => undefined);
   };
 
   const handleShareChat = async (chatId: string) => {
@@ -326,14 +455,17 @@ export default function HomePage() {
       prev.includes(clean) ? prev : [...prev, clean]
     );
     handleSelectSubject(clean);
+    void createSubjectFolder(clean)
+      .then(() => refreshBackendData())
+      .catch(() => undefined);
   };
 
   const handleTogglePinSubject = (subject: string) => {
+    const nextPinned = !pinnedSubjects.includes(subject);
     setPinnedSubjects((prev) =>
-      prev.includes(subject)
-        ? prev.filter((s) => s !== subject)
-        : [...prev, subject]
+      nextPinned ? [...prev, subject] : prev.filter((s) => s !== subject)
     );
+    void createSubjectFolder(subject, nextPinned).catch(() => undefined);
   };
 
   const handleRenameSubject = async (oldSubject: string, newSubject: string) => {
@@ -390,14 +522,12 @@ export default function HomePage() {
   const handleDeleteSubject = async (subject: string) => {
     const matchingDocs = documents.filter((d) => d.subject === subject);
     try {
-      for (const doc of matchingDocs) {
-        await deleteDocument(doc.doc_id);
-        if (activePdfTarget?.doc_id === doc.doc_id) {
-          setActivePdfTarget(null);
-        }
-      }
+      await deleteSubjectFolder(subject);
       const deletedSet = new Set(matchingDocs.map((d) => d.doc_id));
       setAttachedDocs((prev) => prev.filter((d) => !deletedSet.has(d.doc_id)));
+      if (activePdfTarget && deletedSet.has(activePdfTarget.doc_id)) {
+        setActivePdfTarget(null);
+      }
       setCustomSubjects((prev) => prev.filter((s) => s !== subject));
       setPinnedSubjects((prev) => prev.filter((s) => s !== subject));
       if (activeSubject === subject) {
@@ -420,10 +550,10 @@ export default function HomePage() {
 
   const handleUploadFiles = useCallback(
     async (files: FileList, requestedSubject: string) => {
+      if (!authUser) return;
       const fileArray = Array.from(files);
       if (fileArray.length === 0) return;
 
-      // Always bind uploads strictly to the active Subject folder when one is selected
       const effectiveSubject =
         (activeSubject && activeSubject.trim()) ||
         (requestedSubject && requestedSubject.trim()) ||
@@ -466,7 +596,6 @@ export default function HomePage() {
         );
       }
 
-      // Watch background jobs asynchronously without blocking the UI or sidebar
       void Promise.all(
         queuedJobs.map(async (initialJob) => {
           try {
@@ -505,7 +634,9 @@ export default function HomePage() {
                 page_number: 1,
                 subject: u.subject,
               });
-              setIsPdfPanelOpen(true);
+              if (activeView === "chat") {
+                setIsPdfPanelOpen(true);
+              }
               showToast(
                 `Indexed ${u.file_name} (${u.page_count}p) → ${u.subject}`,
                 "success"
@@ -531,11 +662,19 @@ export default function HomePage() {
         showToast(errors[0], "error");
       }
     },
-    [activeSubject, customSubjects, refreshBackendData, showToast]
+    [
+      authUser,
+      activeSubject,
+      activeView,
+      customSubjects,
+      refreshBackendData,
+      showToast,
+    ]
   );
 
-  // Full-screen window drag-and-drop overlay
+  // Full-screen window drag-and-drop overlay (only when logged in)
   useEffect(() => {
+    if (!authUser) return;
     const hasFiles = (e: DragEvent) =>
       Array.from(e.dataTransfer?.types || []).includes("Files");
 
@@ -586,7 +725,7 @@ export default function HomePage() {
       window.removeEventListener("dragleave", handleDragLeave);
       window.removeEventListener("drop", handleDrop);
     };
-  }, [activeSubject, handleUploadFiles]);
+  }, [authUser, activeSubject, handleUploadFiles]);
 
   const handleDeleteDocument = async (docId: string) => {
     await deleteDocument(docId);
@@ -631,13 +770,23 @@ export default function HomePage() {
 
   const sendPrompt = async (
     rawPrompt: string,
-    studyModeOverride?: StudyMode
+    studyModeOverride?: StudyMode,
+    subjectOverride?: string | null
   ) => {
     const prompt = rawPrompt.trim();
     if (!prompt || isStreaming) return;
 
-    // Gather up to last 6 turns of conversation history BEFORE adding new messages
-    const priorHistory: ChatHistoryItem[] = (activeChat?.messages || [])
+    setActiveView("chat");
+
+    const scopedSubject =
+      subjectOverride !== undefined ? subjectOverride : activeSubject;
+    const useExistingThread =
+      activeChat &&
+      (subjectOverride === undefined || activeChat.subject === subjectOverride);
+
+    const priorHistory: ChatHistoryItem[] = (
+      useExistingThread ? activeChat.messages : []
+    )
       .filter((m) => !m.error && !m.isStreaming && m.content.trim().length > 0)
       .slice(-6)
       .map((m) => ({ role: m.role, content: m.content }));
@@ -661,8 +810,8 @@ export default function HomePage() {
     };
 
     const effectiveStudyMode = studyModeOverride || preferences.studyMode;
-    let targetChatId = activeChatId;
-    const threadSubject = activeChat ? activeChat.subject : activeSubject;
+    let targetChatId = useExistingThread ? activeChatId : null;
+    const threadSubject = useExistingThread ? activeChat!.subject : scopedSubject;
 
     if (!targetChatId) {
       targetChatId = createId();
@@ -671,7 +820,7 @@ export default function HomePage() {
       const newThread: ChatThread = {
         id: targetChatId,
         title,
-        subject: activeSubject,
+        subject: scopedSubject,
         created_at: now,
         updated_at: now,
         messages: [userMsg, assistantPlaceholder],
@@ -684,7 +833,7 @@ export default function HomePage() {
           c.id === targetChatId
             ? {
                 ...c,
-                subject: c.subject ?? activeSubject,
+                subject: c.subject ?? scopedSubject,
                 updated_at: now,
                 messages: [...c.messages, userMsg, assistantPlaceholder],
               }
@@ -724,8 +873,12 @@ export default function HomePage() {
         {
           message: prompt,
           history: priorHistory,
-          subject: threadSubject ?? activeSubject,
-          attached_doc_ids: attachedDocs.map((d) => d.doc_id),
+          conversation_id: targetChatId,
+          subject: threadSubject ?? scopedSubject,
+          attached_doc_ids:
+            subjectOverride !== undefined
+              ? []
+              : attachedDocs.map((d) => d.doc_id),
           mode: preferences.offlineMode ? "offline" : "auto",
           provider: preferences.offlineMode ? "ollama" : preferences.provider,
           study_mode: effectiveStudyMode,
@@ -758,6 +911,7 @@ export default function HomePage() {
               retries: payload.retries,
               isStreaming: false,
             }));
+            void fetchDashboard().then(setDashboard).catch(() => undefined);
           },
           onError: (detail) => {
             updateAssistant((m) => ({
@@ -792,29 +946,129 @@ export default function HomePage() {
     void sendPrompt(input);
   };
 
-  const handleSummarizeActiveDocs = () => {
+  const handleSummarizeActiveDocs = (overrideSubject?: string) => {
+    const subj = overrideSubject || activeSubject;
+    if (overrideSubject) {
+      handleSelectSubject(overrideSubject);
+    }
     const scopeText =
-      attachedDocs.length > 0
+      !overrideSubject && attachedDocs.length > 0
         ? attachedDocs.map((d) => d.file_name).join(", ")
-        : activeSubject
-          ? `${activeSubject} documents`
+        : subj
+          ? `${subj} documents`
           : "all uploaded documents";
     void sendPrompt(
-      `Summarize the active documents (${scopeText}) clearly with structured headings, key takeaways, important formulas/definitions, and page citations.`
+      `Summarize the active documents (${scopeText}) clearly with structured headings, key takeaways, important formulas/definitions, and page citations.`,
+      undefined,
+      overrideSubject
     );
   };
 
-  const handleQuizActiveDocs = () => {
+  const handleQuizActiveDocs = (overrideSubject?: string) => {
+    const subj = overrideSubject || activeSubject;
+    if (overrideSubject) {
+      handleSelectSubject(overrideSubject);
+    }
     const scopeText =
-      attachedDocs.length > 0
+      !overrideSubject && attachedDocs.length > 0
         ? attachedDocs.map((d) => d.file_name).join(", ")
-        : activeSubject
-          ? `${activeSubject} documents`
+        : subj
+          ? `${subj} documents`
           : "all uploaded documents";
+    void recordStudyActivity({
+      activity_type: "quiz",
+      subject: subj || "General",
+      topic: `${subj || "Study"} Mock Quiz`,
+      score: 100,
+    })
+      .then(() => fetchDashboard().then(setDashboard))
+      .catch(() => undefined);
     void sendPrompt(
       `Create a 5-question exam-style mock quiz from the active documents (${scopeText}), mixing conceptual and application questions, followed by a concise Answer Key with page citations.`,
-      "exam"
+      "exam",
+      overrideSubject
     );
+  };
+
+  const handleFeedback = async (
+    message: ChatMessage,
+    prevUserQuery: string | undefined,
+    rating: 1 | -1
+  ) => {
+    const cits = message.citations || [];
+    const scores = cits
+      .map((c) => c.rerank_score)
+      .filter((s) => Number.isFinite(s))
+      .map((s) => 1 / (1 + Math.exp(-Math.max(-10, Math.min(10, s)))));
+    const avgConf =
+      scores.length > 0
+        ? Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(3))
+        : null;
+
+    setChats((prev) =>
+      prev.map((chat) =>
+        chat.id === activeChatId
+          ? {
+              ...chat,
+              messages: chat.messages.map((m) =>
+                m.id === message.id ? { ...m, rating } : m
+              ),
+            }
+          : chat
+      )
+    );
+
+    try {
+      await submitFeedback({
+        conversation_id: activeChatId,
+        message_id: message.id,
+        query: prevUserQuery || activeChat?.title || "Study Query",
+        retrieved_chunks: cits.map((c) => ({
+          doc_id: c.doc_id,
+          file_name: c.file_name,
+          page_number: c.page_number,
+          snippet: c.snippet,
+          rerank_score: c.rerank_score,
+        })),
+        answer: message.content,
+        rating,
+        citation_confidence: avgConf,
+        grounded: cits.length > 0,
+      });
+      showToast(
+        rating === 1
+          ? "Thanks! Positive feedback logged."
+          : "Feedback logged for quality improvement.",
+        "info"
+      );
+      const dash = await fetchDashboard();
+      setDashboard(dash);
+    } catch {
+      showToast("Could not save feedback right now.", "error");
+    }
+  };
+
+  const handleRateFlashcard = (
+    card: FlashcardItem,
+    status: "got_it" | "review_again"
+  ) => {
+    const subj =
+      (flashcardSubject && flashcardSubject !== "all"
+        ? flashcardSubject
+        : activeSubject) || "General";
+    void recordStudyActivity({
+      activity_type:
+        status === "got_it" ? "flashcard_got_it" : "flashcard_review_again",
+      subject: subj,
+      topic: card.front.slice(0, 90),
+      metadata: {
+        doc_id: card.doc_id,
+        file_name: card.file_name,
+        page_number: card.page_number,
+      },
+    })
+      .then(() => fetchDashboard().then(setDashboard))
+      .catch(() => undefined);
   };
 
   const handleExportPdf = () => {
@@ -977,9 +1231,14 @@ export default function HomePage() {
     }
   };
 
-  const handleMakeFlashcards = (topic?: string, citations?: CitationItem[]) => {
+  const handleMakeFlashcards = (
+    topic?: string,
+    citations?: CitationItem[],
+    subjectOverride?: string
+  ) => {
     const cleanTopic = (topic || "").trim().slice(0, 140);
     const derivedSubject =
+      subjectOverride ||
       activeSubject ||
       (citations && citations[0]
         ? documents.find((d) => d.doc_id === citations[0].doc_id)?.subject
@@ -988,7 +1247,9 @@ export default function HomePage() {
     const derivedDocIds =
       citations && citations.length > 0
         ? Array.from(new Set(citations.map((c) => c.doc_id).filter(Boolean)))
-        : attachedDocs.map((d) => d.doc_id);
+        : subjectOverride
+          ? []
+          : attachedDocs.map((d) => d.doc_id);
 
     setFlashcardSubject(derivedSubject);
     setFlashcardTopic(cleanTopic);
@@ -1003,12 +1264,54 @@ export default function HomePage() {
     });
   };
 
+  if (authChecking) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+        <div className="flex items-center gap-2.5 text-sm">
+          <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-blue)]" />
+          <span>Loading your study workspace…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <>
+        <LoginView
+          theme={preferences.theme}
+          onToggleTheme={() =>
+            handleUpdatePreferences({
+              theme: preferences.theme === "dark" ? "light" : "dark",
+            })
+          }
+          onAuthenticated={(session, rememberMe) =>
+            void handleAuthenticated(session, rememberMe)
+          }
+        />
+
+        {sharedView && (
+          <SharedConversationModal
+            sharedView={sharedView}
+            theme={preferences.theme}
+            onClose={() => setSharedView(null)}
+            onOpenCitation={handleOpenCitation}
+          />
+        )}
+      </>
+    );
+  }
+
   return (
     <>
-      <div className="no-print flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <div className="no-print flex h-dvh w-full max-w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
         <Sidebar
+          user={authUser}
+          onLogout={() => void handleLogout()}
           collapsed={sidebarCollapsed}
           onCollapse={() => setSidebarCollapsed(true)}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
           activeView={activeView}
           onSelectView={(view) => {
             setActiveView(view);
@@ -1017,11 +1320,16 @@ export default function HomePage() {
               if (activeSubject) {
                 setFlashcardSubject(activeSubject);
               }
+            } else if (view === "dashboard") {
+              void fetchDashboard().then(setDashboard).catch(() => undefined);
             }
           }}
           chats={chats}
           activeChatId={activeChatId}
-          onSelectChat={handleSelectChat}
+          onSelectChat={(id) => {
+            handleSelectChat(id);
+            setMobileSidebarOpen(false);
+          }}
           onNewChat={handleNewChat}
           onDeleteChat={handleDeleteChat}
           onTogglePinChat={handleTogglePinChat}
@@ -1031,7 +1339,10 @@ export default function HomePage() {
           customSubjects={customSubjects}
           pinnedSubjects={pinnedSubjects}
           activeSubject={activeSubject}
-          onSelectSubject={handleSelectSubject}
+          onSelectSubject={(subj) => {
+            handleSelectSubject(subj);
+            setMobileSidebarOpen(false);
+          }}
           onAddSubject={handleAddSubject}
           onTogglePinSubject={handleTogglePinSubject}
           onRenameSubject={handleRenameSubject}
@@ -1044,10 +1355,33 @@ export default function HomePage() {
           health={health}
         />
 
-        {activeView === "flashcards" ? (
+        {activeView === "dashboard" ? (
+          <DashboardView
+            user={authUser}
+            dashboard={dashboard}
+            sidebarCollapsed={sidebarCollapsed}
+            onExpandSidebar={() => setSidebarCollapsed(false)}
+            onOpenMobileDrawer={() => setMobileSidebarOpen(true)}
+            activeSubject={activeSubject}
+            onStartStudying={(subj) => {
+              if (subj !== undefined) {
+                handleSelectSubject(subj);
+              }
+              setActiveChatId(null);
+              setActiveView("chat");
+            }}
+            onUploadFiles={handleUploadFiles}
+            onSummarizeSubject={(subj) => handleSummarizeActiveDocs(subj)}
+            onQuizSubject={(subj) => handleQuizActiveDocs(subj)}
+            onFlashcardsSubject={(subj, topic) =>
+              handleMakeFlashcards(topic, undefined, subj)
+            }
+          />
+        ) : activeView === "flashcards" ? (
           <FlashcardsView
             sidebarCollapsed={sidebarCollapsed}
             onExpandSidebar={() => setSidebarCollapsed(false)}
+            onOpenMobileDrawer={() => setMobileSidebarOpen(true)}
             subjects={allSubjects}
             documents={documents}
             activeSubject={activeSubject}
@@ -1070,11 +1404,13 @@ export default function HomePage() {
               setActivePdfTarget(target);
               setIsPdfPanelOpen(true);
             }}
+            onRateCard={handleRateFlashcard}
           />
         ) : (
           <ChatWorkspace
             sidebarCollapsed={sidebarCollapsed}
             onExpandSidebar={() => setSidebarCollapsed(false)}
+            onOpenMobileDrawer={() => setMobileSidebarOpen(true)}
             messages={activeChat?.messages || []}
             input={input}
             onInputChange={setInput}
@@ -1090,8 +1426,8 @@ export default function HomePage() {
             isPdfPanelOpen={isPdfPanelOpen}
             onTogglePdfPanel={() => setIsPdfPanelOpen((prev) => !prev)}
             onQuickUploadFiles={handleUploadFiles}
-            onSummarizeActiveDocs={handleSummarizeActiveDocs}
-            onQuizActiveDocs={handleQuizActiveDocs}
+            onSummarizeActiveDocs={() => handleSummarizeActiveDocs()}
+            onQuizActiveDocs={() => handleQuizActiveDocs()}
             onExportPdf={handleExportPdf}
             onExportMarkdown={handleExportMarkdown}
             onExportAnki={handleExportAnki}
@@ -1114,7 +1450,12 @@ export default function HomePage() {
             onOpenCitation={handleOpenCitation}
             savedCitations={savedCitations}
             onToggleBookmark={handleToggleBookmark}
-            onMakeFlashcards={handleMakeFlashcards}
+            onMakeFlashcards={(topic, cits) =>
+              handleMakeFlashcards(topic, cits)
+            }
+            onFeedback={(msg, prevQuery, rating) =>
+              void handleFeedback(msg, prevQuery, rating)
+            }
             toast={toast}
           />
         )}
@@ -1158,7 +1499,7 @@ export default function HomePage() {
             style={{ backgroundColor: "var(--overlay-backdrop)" }}
           >
             <div
-              className="flex flex-col items-center justify-center rounded-3xl border-2 border-dashed px-12 py-10 text-center shadow-2xl"
+              className="flex flex-col items-center justify-center rounded-3xl border-2 border-dashed px-8 sm:px-12 py-10 text-center shadow-2xl"
               style={{
                 backgroundColor: "var(--overlay-card-bg)",
                 borderColor: "var(--overlay-card-border)",
@@ -1189,50 +1530,13 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Read-Only Shared Conversation Modal */}
         {sharedView && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
-            <div className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
-              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
-                <div>
-                  <h2 className="font-serif-display text-xl font-normal text-[var(--text-primary)]">
-                    {sharedView.title}
-                  </h2>
-                  <p className="text-xs text-[var(--text-muted)]">
-                    Read-only shared study thread
-                    {sharedView.subject ? ` · ${sharedView.subject}` : ""}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSharedView(null)}
-                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="flex-1 overflow-y-auto p-5 space-y-5">
-                {sharedView.messages.map((msg, idx) =>
-                  msg.role === "user" ? (
-                    <div key={msg.id || idx} className="flex justify-end">
-                      <div className="max-w-[85%] rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2.5 text-sm text-[var(--text-primary)]">
-                        {msg.content}
-                      </div>
-                    </div>
-                  ) : (
-                    <div key={msg.id || idx}>
-                      <MarkdownMessage
-                        content={msg.content}
-                        citations={msg.citations}
-                        theme={preferences.theme}
-                        onCitationClick={handleOpenCitation}
-                      />
-                    </div>
-                  )
-                )}
-              </div>
-            </div>
-          </div>
+          <SharedConversationModal
+            sharedView={sharedView}
+            theme={preferences.theme}
+            onClose={() => setSharedView(null)}
+            onOpenCitation={handleOpenCitation}
+          />
         )}
       </div>
 
@@ -1283,5 +1587,62 @@ export default function HomePage() {
         </section>
       )}
     </>
+  );
+}
+
+function SharedConversationModal({
+  sharedView,
+  theme,
+  onClose,
+  onOpenCitation,
+}: {
+  sharedView: SharePayload;
+  theme: "dark" | "light";
+  onClose: () => void;
+  onOpenCitation: (cit: CitationItem) => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
+      <div className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div>
+            <h2 className="font-serif-display text-xl font-normal text-[var(--text-primary)]">
+              {sharedView.title}
+            </h2>
+            <p className="text-xs text-[var(--text-muted)]">
+              Read-only shared study thread
+              {sharedView.subject ? ` · ${sharedView.subject}` : ""}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {sharedView.messages.map((msg, idx) =>
+            msg.role === "user" ? (
+              <div key={msg.id || idx} className="flex justify-end">
+                <div className="max-w-[85%] rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2.5 text-sm text-[var(--text-primary)]">
+                  {msg.content}
+                </div>
+              </div>
+            ) : (
+              <div key={msg.id || idx}>
+                <MarkdownMessage
+                  content={msg.content}
+                  citations={msg.citations}
+                  theme={theme}
+                  onCitationClick={onOpenCitation}
+                />
+              </div>
+            )
+          )}
+        </div>
+      </div>
+    </div>
   );
 }

@@ -6,6 +6,8 @@ import {
   Filter,
   FolderOpen,
   Layers,
+  LayoutDashboard,
+  LogOut,
   MessageSquarePlus,
   MoreVertical,
   PanelLeftClose,
@@ -20,8 +22,10 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import type {
+  AuthUser,
   ChatThread,
   DocumentItem,
   HealthResponse,
@@ -41,8 +45,12 @@ type ContextMenuState =
   | null;
 
 interface SidebarProps {
+  user: AuthUser;
+  onLogout: () => void;
   collapsed: boolean;
   onCollapse: () => void;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
   chats: ChatThread[];
   activeChatId: string | null;
   onSelectChat: (chatId: string) => void;
@@ -62,8 +70,8 @@ interface SidebarProps {
   onShareSubject: (subject: string) => void;
   onDeleteSubject: (subject: string) => Promise<void>;
   savedCitationsCount: number;
-  activeView: "chat" | "flashcards";
-  onSelectView: (view: "chat" | "flashcards") => void;
+  activeView: "dashboard" | "chat" | "flashcards";
+  onSelectView: (view: "dashboard" | "chat" | "flashcards") => void;
   activeModal: WorkspaceModalKind;
   onOpenModal: (modal: WorkspaceModalKind) => void;
   preferences: UserPreferences;
@@ -71,8 +79,12 @@ interface SidebarProps {
 }
 
 export function Sidebar({
+  user,
+  onLogout,
   collapsed,
   onCollapse,
+  mobileOpen,
+  onCloseMobile,
   chats,
   activeChatId,
   onSelectChat,
@@ -111,6 +123,7 @@ export function Sidebar({
   const [editingValue, setEditingValue] = useState("");
 
   const menuRef = useRef<HTMLDivElement>(null);
+  const touchStartX = useRef<number | null>(null);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -218,10 +231,6 @@ export function Sidebar({
     }
   };
 
-  if (collapsed) {
-    return null;
-  }
-
   const isOffline = preferences.offlineMode || preferences.provider === "ollama";
   const connectionLabel = isOffline
     ? "Offline · Ollama"
@@ -239,15 +248,41 @@ export function Sidebar({
       : null;
 
   return (
-    <aside className="relative flex h-full w-[260px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
+    <>
+      {mobileOpen && (
+        <div
+          onClick={onCloseMobile}
+          aria-hidden="true"
+          className="fixed inset-0 z-40 bg-black/55 backdrop-blur-[1px] md:hidden"
+        />
+      )}
+      <aside
+        onTouchStart={(e) => {
+          touchStartX.current = e.touches[0]?.clientX ?? null;
+        }}
+        onTouchEnd={(e) => {
+          if (touchStartX.current === null) return;
+          const endX = e.changedTouches[0]?.clientX ?? touchStartX.current;
+          if (touchStartX.current - endX > 60) {
+            onCloseMobile();
+          }
+          touchStartX.current = null;
+        }}
+        className={`fixed inset-y-0 left-0 z-50 flex h-full w-[280px] max-w-[85vw] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none transition-transform duration-250 ease-out md:static md:w-[260px] md:max-w-none md:translate-x-0 ${
+          mobileOpen ? "translate-x-0" : "-translate-x-full"
+        } ${collapsed ? "md:hidden" : "md:flex"}`}
+      >
       {/* Top Bar */}
       <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2">
         <button
           type="button"
-          onClick={onNewChat}
+          onClick={() => {
+            onSelectView("dashboard");
+            onCloseMobile();
+          }}
           className="flex items-center gap-2 text-sm font-semibold tracking-tight text-[var(--text-primary)] cursor-pointer"
         >
-          <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-[#3B82F6]/15 text-[#3B82F6]">
+          <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--accent-blue)]/15 text-[var(--accent-blue)]">
             <Sparkles className="h-3.5 w-3.5" />
           </span>
           <span>StudyRAG</span>
@@ -266,9 +301,17 @@ export function Sidebar({
             type="button"
             onClick={onCollapse}
             title="Collapse sidebar"
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            className="hidden md:inline-flex rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
           >
             <PanelLeftClose className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="Close navigation menu"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:hidden cursor-pointer"
+          >
+            <X className="h-4 w-4" />
           </button>
         </div>
       </div>
@@ -276,42 +319,69 @@ export function Sidebar({
       {/* Primary Nav */}
       <nav className="space-y-0.5 px-2.5 py-1.5">
         <SidebarNavButton
+          icon={<LayoutDashboard className="h-4 w-4" />}
+          label="Dashboard"
+          active={activeView === "dashboard" && activeModal === null}
+          onClick={() => {
+            onSelectView("dashboard");
+            onCloseMobile();
+          }}
+        />
+        <SidebarNavButton
           icon={<MessageSquarePlus className="h-4 w-4" />}
           label="New chat"
           active={activeView === "chat" && activeModal === null && activeChatId === null}
-          onClick={onNewChat}
+          onClick={() => {
+            onNewChat();
+            onCloseMobile();
+          }}
         />
         <SidebarNavButton
           icon={<Layers className="h-4 w-4" />}
           label="Flashcards"
           active={activeView === "flashcards" && activeModal === null}
-          onClick={() => onSelectView("flashcards")}
+          onClick={() => {
+            onSelectView("flashcards");
+            onCloseMobile();
+          }}
         />
         <SidebarNavButton
           icon={<FolderOpen className="h-4 w-4" />}
           label="PDF Library"
           badge={documents.length > 0 ? String(documents.length) : undefined}
           active={activeModal === "library"}
-          onClick={() => onOpenModal("library")}
+          onClick={() => {
+            onOpenModal("library");
+            onCloseMobile();
+          }}
         />
         <SidebarNavButton
           icon={<SearchCode className="h-4 w-4" />}
           label="Search Inspector"
           active={activeModal === "inspector"}
-          onClick={() => onOpenModal("inspector")}
+          onClick={() => {
+            onOpenModal("inspector");
+            onCloseMobile();
+          }}
         />
         <SidebarNavButton
           icon={<Bookmark className="h-4 w-4" />}
           label="Saved Citations"
           badge={savedCitationsCount > 0 ? String(savedCitationsCount) : undefined}
           active={activeModal === "citations"}
-          onClick={() => onOpenModal("citations")}
+          onClick={() => {
+            onOpenModal("citations");
+            onCloseMobile();
+          }}
         />
         <SidebarNavButton
           icon={<SlidersHorizontal className="h-4 w-4" />}
           label="Customize"
           active={activeModal === "customize"}
-          onClick={() => onOpenModal("customize")}
+          onClick={() => {
+            onOpenModal("customize");
+            onCloseMobile();
+          }}
         />
       </nav>
 
@@ -577,32 +647,59 @@ export function Sidebar({
       </div>
 
       {/* Footer */}
-      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] px-3 py-2.5">
-        <button
-          type="button"
-          onClick={() => onOpenModal("customize")}
-          className="flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
-        >
-          <span
-            className={`h-2 w-2 rounded-full ${
-              health
-                ? isOffline
-                  ? "bg-amber-400"
-                  : "bg-emerald-400"
-                : "bg-rose-400"
-            }`}
-          />
-          <span className="truncate max-w-[155px]">{connectionLabel}</span>
-        </button>
+      <div className="border-t border-[var(--border-subtle)] px-3 py-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex items-center gap-2">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent-blue)]/18 text-xs font-semibold text-[var(--accent-blue)]">
+              {(user.display_name || "S").slice(0, 1).toUpperCase()}
+            </span>
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-[var(--text-primary)]">
+                {user.display_name}
+              </div>
+              <div className="truncate text-[10px] text-[var(--text-muted)]">
+                {user.email}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onLogout}
+            title="Sign out"
+            aria-label="Sign out"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/12 hover:text-rose-500 transition-colors cursor-pointer"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={() => onOpenModal("customize")}
-          title="Settings & Provider Status"
-          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-        >
-          <Settings className="h-4 w-4" />
-        </button>
+        <div className="flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => onOpenModal("customize")}
+            className="flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                health
+                  ? isOffline
+                    ? "bg-amber-400"
+                    : "bg-emerald-400"
+                  : "bg-rose-400"
+              }`}
+            />
+            <span className="truncate max-w-[155px]">{connectionLabel}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenModal("customize")}
+            title="Settings & Provider Status"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Floating Gemini-style Context Menu */}
@@ -710,7 +807,8 @@ export function Sidebar({
           )}
         </div>
       )}
-    </aside>
+      </aside>
+    </>
   );
 }
 

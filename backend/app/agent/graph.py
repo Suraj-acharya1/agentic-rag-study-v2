@@ -50,6 +50,7 @@ _FOLLOWUP_REF_RE = re.compile(
 
 
 class AgentState(TypedDict):
+    user_id: Optional[str]
     query: str
     original_query: str
     history: list[dict[str, str]]
@@ -218,13 +219,18 @@ class AgenticRAGGraph:
         return ids
 
     def _route_after_subject(self, state: AgentState) -> str:
+        user_id = state.get("user_id")
         attached_ids = self._effective_attached_ids(state)
         query = state.get("query", "")
-        all_docs = self.sqlite_store.list_documents(subject=state.get("target_subject"))
+        all_docs = self.sqlite_store.list_documents(
+            subject=state.get("target_subject"), user_id=user_id
+        )
 
         if attached_ids:
             attached_docs = [
-                d for d in self.sqlite_store.list_documents() if d.doc_id in attached_ids
+                d
+                for d in self.sqlite_store.list_documents(user_id=user_id)
+                if d.doc_id in attached_ids
             ]
             if attached_docs:
                 if _TWO_HOP_QUERY_RE.search(query):
@@ -252,13 +258,18 @@ class AgenticRAGGraph:
         doc_ids: Optional[list[str]],
         subject: Optional[str],
         char_budget: int,
+        user_id: Optional[str] = None,
     ) -> list[RerankedPassage]:
         parents = []
         if doc_ids:
             for did in doc_ids:
-                parents.extend(self.sqlite_store.list_parent_chunks(doc_id=did))
+                parents.extend(
+                    self.sqlite_store.list_parent_chunks(doc_id=did, user_id=user_id)
+                )
         else:
-            parents = self.sqlite_store.list_parent_chunks(subject=subject)
+            parents = self.sqlite_store.list_parent_chunks(
+                subject=subject, user_id=user_id
+            )
 
         passages: list[RerankedPassage] = []
         total_chars = 0
@@ -292,6 +303,7 @@ class AgenticRAGGraph:
             doc_ids=attached_ids if attached_ids else None,
             subject=state.get("target_subject"),
             char_budget=self.fast_full_doc_max_chars,
+            user_id=state.get("user_id"),
         )
         return {
             "passages": passages,
@@ -308,6 +320,7 @@ class AgenticRAGGraph:
         Hop 2: Search across ALL other uploaded PDFs in the subject using those concepts,
                returning up to 10 diverse passages spanning multiple files and pages.
         """
+        user_id = state.get("user_id")
         attached_ids = self._effective_attached_ids(state)
         attached_set = set(attached_ids)
         target_subject = state.get("target_subject")
@@ -317,6 +330,7 @@ class AgenticRAGGraph:
                 doc_ids=attached_ids,
                 subject=None,
                 char_budget=min(16000, self.fast_full_doc_max_chars // 2),
+                user_id=user_id,
             )
             if attached_ids
             else []
@@ -328,12 +342,14 @@ class AgenticRAGGraph:
                 query=state["query"],
                 subject=target_subject,
                 top_k=self.candidate_k,
+                user_id=user_id,
             )
             hop1_passages = self.reranker.rerank(
                 query=state["query"],
                 candidates=initial_hits,
                 top_k=4,
                 max_candidates=self.candidate_k,
+                user_id=user_id,
             )
 
         extracted_concepts: list[str] = [state["query"]]
@@ -379,6 +395,7 @@ class AgenticRAGGraph:
                 subject=target_subject,
                 doc_id=None,
                 top_k=self.candidate_k,
+                user_id=user_id,
             )
             for hit in hits:
                 existing = merged_hits.get(hit.child_id)
@@ -395,6 +412,7 @@ class AgenticRAGGraph:
             candidates=hop2_candidates,
             top_k=20,
             max_candidates=self.candidate_k,
+            user_id=user_id,
         )
         diverse_hop2 = self._select_diverse_passages(reranked_hop2, limit=10)
 
@@ -578,7 +596,7 @@ class AgenticRAGGraph:
             return {"target_subject": requested}
 
         attached_ids = self._effective_attached_ids(state)
-        docs = self.sqlite_store.list_documents()
+        docs = self.sqlite_store.list_documents(user_id=state.get("user_id"))
         if attached_ids:
             attached_subjects = sorted(
                 {d.subject for d in docs if d.doc_id in attached_ids}
@@ -661,6 +679,7 @@ class AgenticRAGGraph:
     async def _hybrid_retriever(self, state: AgentState) -> dict[str, Any]:
         sub_queries = state.get("sub_queries") or [state["query"]]
         merged: dict[str, HybridSearchResult] = {}
+        user_id = state.get("user_id")
 
         for sq in sub_queries:
             hits = self.indexer.search(
@@ -668,6 +687,7 @@ class AgenticRAGGraph:
                 subject=state.get("target_subject"),
                 doc_id=state.get("doc_id"),
                 top_k=self.candidate_k,
+                user_id=user_id,
             )
             for hit in hits:
                 existing = merged.get(hit.child_id)
@@ -688,6 +708,7 @@ class AgenticRAGGraph:
             candidates=candidates,
             top_k=self.rerank_top_k,
             max_candidates=self.candidate_k,
+            user_id=state.get("user_id"),
         )
         return {"passages": passages}
 
@@ -932,6 +953,7 @@ class AgenticRAGGraph:
         provider: Optional[ProviderPreference] = None,
         study_mode: Literal["study", "exam", "eli5"] = "study",
         strict_grounding: bool = True,
+        user_id: Optional[str] = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """
         Execute the LangGraph agent and yield SSE events:
@@ -954,6 +976,7 @@ class AgenticRAGGraph:
         ]
 
         initial_state: AgentState = {
+            "user_id": user_id,
             "query": query,
             "original_query": query,
             "history": normalized_history,

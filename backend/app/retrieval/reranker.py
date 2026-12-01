@@ -164,6 +164,7 @@ class CrossEncoderReranker:
         candidates: Sequence[HybridSearchResult],
         top_k: int = 8,
         max_candidates: int = 15,
+        user_id: Optional[str] = None,
     ) -> list[RerankedPassage]:
         if not candidates:
             return []
@@ -196,7 +197,9 @@ class CrossEncoderReranker:
                 break
 
         parent_ids = [cand.parent_id for cand, _ in selected]
-        parent_map = self.sqlite_store.get_parent_chunks_by_ids(parent_ids)
+        parent_map = self.sqlite_store.get_parent_chunks_by_ids(
+            parent_ids, user_id=user_id
+        )
 
         passages: list[RerankedPassage] = []
         for cand, score in selected:

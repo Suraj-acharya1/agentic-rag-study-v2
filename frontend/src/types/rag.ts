@@ -3,6 +3,19 @@ export type ProviderPreference = "auto" | "groq" | "gemini" | "ollama";
 export type StudyMode = "study" | "exam" | "eli5";
 export type ThemeMode = "dark" | "light";
 
+export interface AuthUser {
+  user_id: string;
+  email: string;
+  display_name: string;
+  created_at?: string;
+}
+
+export interface AuthSessionResponse {
+  access_token: string;
+  token_type: string;
+  user: AuthUser;
+}
+
 export interface DocumentItem {
   doc_id: string;
   file_name: string;
@@ -48,6 +61,39 @@ export interface SubjectCountItem {
   subject: string;
   document_count: number;
   total_pages: number;
+  chat_count: number;
+  pinned: boolean;
+}
+
+export interface WeakAreaItem {
+  subject: string;
+  topic: string;
+  review_again_count: number;
+  mastered_count: number;
+  low_quiz_count: number;
+  priority: number;
+}
+
+export interface EvaluationMetrics {
+  avg_citation_confidence: number;
+  groundedness_rate: number;
+  total_answers: number;
+  thumbs_up: number;
+  thumbs_down: number;
+  feedback_total: number;
+}
+
+export interface DashboardSummary {
+  user: AuthUser;
+  subjects: SubjectCountItem[];
+  streak_days: number;
+  total_active_days: number;
+  cards_mastered: number;
+  cards_review_again: number;
+  quizzes_scored: number;
+  avg_quiz_score: number | null;
+  weak_areas: WeakAreaItem[];
+  evaluation: EvaluationMetrics;
 }
 
 export interface DocumentPageItem {
@@ -158,6 +204,7 @@ export interface ChatMessage {
   citations?: CitationItem[];
   model?: string | null;
   retries?: number;
+  rating?: 1 | -1 | null;
   isStreaming?: boolean;
   error?: string;
 }

@@ -2,11 +2,21 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
+
+
+@dataclass
+class UserRecord:
+    user_id: str
+    email: str
+    display_name: str
+    password_hash: str
+    created_at: str
 
 
 @dataclass
@@ -20,6 +30,7 @@ class DocumentRecord:
     ocr_pages: list[int]
     warnings: list[str]
     created_at: str
+    user_id: str = "default"
 
 
 @dataclass
@@ -33,6 +44,7 @@ class ParentChunkRecord:
     heading: str
     content: str
     token_count: int
+    user_id: str = "default"
 
 
 @dataclass
@@ -47,13 +59,27 @@ class ChildChunkRecord:
     heading: str
     content: str
     token_count: int
+    user_id: str = "default"
 
 
 class SQLiteStore:
-    """SQLite persistence layer for documents, parent chunks, and child chunks."""
+    """
+    Relational persistence layer (SQLite with PostgreSQL-ready schema via DATABASE_URL)
+    enforcing strict per-user isolation across users, documents, chunks, subjects,
+    conversations, messages, study_activity, feedback, flashcard_decks, and shares.
+    """
 
-    def __init__(self, db_path: Path | str) -> None:
-        self.db_path = Path(db_path)
+    def __init__(
+        self,
+        db_path: Path | str,
+        database_url: Optional[str] = None,
+    ) -> None:
+        self.database_url = (database_url or "").strip() or None
+        if self.database_url and self.database_url.startswith("sqlite:///"):
+            resolved = self.database_url[len("sqlite:///") :]
+            self.db_path = Path(resolved)
+        else:
+            self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
 
@@ -71,13 +97,47 @@ class SQLiteStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _ensure_column(
+        conn: sqlite3.Connection,
+        table: str,
+        column: str,
+        col_def: str,
+    ) -> None:
+        cols = {
+            row["name"]
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if cols and column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def};")
+
     def init_db(self) -> None:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_users_email
+                    ON users(email);
+
+                CREATE TABLE IF NOT EXISTS subjects (
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, name)
+                );
+
                 CREATE TABLE IF NOT EXISTS documents (
                     doc_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL DEFAULT 'default',
                     file_name TEXT NOT NULL,
                     subject TEXT NOT NULL,
                     file_path TEXT NOT NULL,
@@ -88,11 +148,9 @@ class SQLiteStore:
                     created_at TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_documents_subject
-                    ON documents(subject);
-
                 CREATE TABLE IF NOT EXISTS parent_chunks (
                     parent_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL DEFAULT 'default',
                     doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
                     subject TEXT NOT NULL,
                     file_name TEXT NOT NULL,
@@ -103,11 +161,9 @@ class SQLiteStore:
                     token_count INTEGER NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_parent_chunks_doc_page
-                    ON parent_chunks(doc_id, page_number);
-
                 CREATE TABLE IF NOT EXISTS child_chunks (
                     child_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL DEFAULT 'default',
                     parent_id TEXT NOT NULL REFERENCES parent_chunks(parent_id) ON DELETE CASCADE,
                     doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
                     subject TEXT NOT NULL,
@@ -119,11 +175,82 @@ class SQLiteStore:
                     token_count INTEGER NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_child_chunks_subject_doc
-                    ON child_chunks(subject, doc_id);
+                CREATE TABLE IF NOT EXISTS conversations (
+                    conversation_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    subject TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
+                    ON conversations(user_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    message_id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    traces_json TEXT NOT NULL DEFAULT '[]',
+                    model TEXT,
+                    retries INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_conv_created
+                    ON messages(conversation_id, created_at ASC);
+
+                CREATE TABLE IF NOT EXISTS study_activity (
+                    activity_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    activity_type TEXT NOT NULL,
+                    subject TEXT,
+                    topic TEXT,
+                    score REAL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_study_activity_user_date
+                    ON study_activity(user_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS feedback (
+                    feedback_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    conversation_id TEXT,
+                    message_id TEXT,
+                    query TEXT NOT NULL,
+                    retrieved_chunks_json TEXT NOT NULL DEFAULT '[]',
+                    answer TEXT NOT NULL,
+                    rating INTEGER NOT NULL,
+                    citation_confidence REAL,
+                    grounded INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_feedback_user_date
+                    ON feedback(user_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS flashcard_decks (
+                    deck_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    subject TEXT,
+                    topic TEXT,
+                    cards_json TEXT NOT NULL DEFAULT '[]',
+                    topic_links_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_flashcard_decks_user
+                    ON flashcard_decks(user_id, created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS shares (
                     share_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL DEFAULT 'default',
                     title TEXT NOT NULL,
                     subject TEXT,
                     messages_json TEXT NOT NULL,
@@ -131,6 +258,88 @@ class SQLiteStore:
                 );
                 """
             )
+
+            # Idempotent migrations for existing Sprint 1 SQLite files
+            for tbl in ("documents", "parent_chunks", "child_chunks", "shares"):
+                self._ensure_column(conn, tbl, "user_id", "TEXT NOT NULL DEFAULT 'default'")
+
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_documents_subject
+                    ON documents(subject);
+                CREATE INDEX IF NOT EXISTS idx_documents_user_subject
+                    ON documents(user_id, subject);
+                CREATE INDEX IF NOT EXISTS idx_parent_chunks_doc_page
+                    ON parent_chunks(doc_id, page_number);
+                CREATE INDEX IF NOT EXISTS idx_parent_chunks_user_doc
+                    ON parent_chunks(user_id, doc_id, page_number);
+                CREATE INDEX IF NOT EXISTS idx_child_chunks_subject_doc
+                    ON child_chunks(subject, doc_id);
+                CREATE INDEX IF NOT EXISTS idx_child_chunks_user_subject_doc
+                    ON child_chunks(user_id, subject, doc_id);
+                """
+            )
+
+    # ── Users ─────────────────────────────────────────────────────────────────
+
+    def create_user(
+        self,
+        user_id: str,
+        email: str,
+        display_name: str,
+        password_hash: str,
+    ) -> UserRecord:
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (user_id, email, display_name, password_hash, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_id, email, display_name, password_hash, created_at),
+            )
+        return UserRecord(
+            user_id=user_id,
+            email=email,
+            display_name=display_name,
+            password_hash=password_hash,
+            created_at=created_at,
+        )
+
+    def get_user_by_email(self, email: str) -> Optional[UserRecord]:
+        clean = (email or "").strip().lower()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (clean,),
+            ).fetchone()
+        if row is None:
+            return None
+        return UserRecord(
+            user_id=str(row["user_id"]),
+            email=str(row["email"]),
+            display_name=str(row["display_name"]),
+            password_hash=str(row["password_hash"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def get_user_by_id(self, user_id: str) -> Optional[UserRecord]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return UserRecord(
+            user_id=str(row["user_id"]),
+            email=str(row["email"]),
+            display_name=str(row["display_name"]),
+            password_hash=str(row["password_hash"]),
+            created_at=str(row["created_at"]),
+        )
+
+    # ── Documents & Chunks ────────────────────────────────────────────────────
 
     def save_document(
         self,
@@ -142,6 +351,7 @@ class SQLiteStore:
         scanned_pages: Sequence[int] = (),
         ocr_pages: Sequence[int] = (),
         warnings: Sequence[str] = (),
+        user_id: str = "default",
     ) -> DocumentRecord:
         created_at = datetime.now(timezone.utc).isoformat()
         scanned_list = list(scanned_pages)
@@ -151,13 +361,21 @@ class SQLiteStore:
         with self._connect() as conn:
             conn.execute(
                 """
+                INSERT OR IGNORE INTO subjects (user_id, name, pinned, created_at)
+                VALUES (?, ?, 0, ?)
+                """,
+                (user_id, subject, created_at),
+            )
+            conn.execute(
+                """
                 INSERT INTO documents (
-                    doc_id, file_name, subject, file_path, page_count,
+                    doc_id, user_id, file_name, subject, file_path, page_count,
                     scanned_pages, ocr_pages, warnings, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc_id,
+                    user_id,
                     file_name,
                     subject,
                     file_path,
@@ -179,22 +397,28 @@ class SQLiteStore:
             ocr_pages=ocr_list,
             warnings=warnings_list,
             created_at=created_at,
+            user_id=user_id,
         )
 
-    def save_parent_chunks(self, parents: Sequence[ParentChunkRecord]) -> None:
+    def save_parent_chunks(
+        self,
+        parents: Sequence[ParentChunkRecord],
+        user_id: Optional[str] = None,
+    ) -> None:
         if not parents:
             return
         with self._connect() as conn:
             conn.executemany(
                 """
                 INSERT INTO parent_chunks (
-                    parent_id, doc_id, subject, file_name,
+                    parent_id, user_id, doc_id, subject, file_name,
                     page_number, page_numbers, heading, content, token_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
                         p.parent_id,
+                        user_id or p.user_id,
                         p.doc_id,
                         p.subject,
                         p.file_name,
@@ -208,20 +432,25 @@ class SQLiteStore:
                 ],
             )
 
-    def save_child_chunks(self, children: Sequence[ChildChunkRecord]) -> None:
+    def save_child_chunks(
+        self,
+        children: Sequence[ChildChunkRecord],
+        user_id: Optional[str] = None,
+    ) -> None:
         if not children:
             return
         with self._connect() as conn:
             conn.executemany(
                 """
                 INSERT INTO child_chunks (
-                    child_id, parent_id, doc_id, subject, file_name,
+                    child_id, user_id, parent_id, doc_id, subject, file_name,
                     page_number, page_numbers, heading, content, token_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
                         c.child_id,
+                        user_id or c.user_id,
                         c.parent_id,
                         c.doc_id,
                         c.subject,
@@ -236,53 +465,69 @@ class SQLiteStore:
                 ],
             )
 
-    def get_document(self, doc_id: str) -> Optional[DocumentRecord]:
+    def get_document(
+        self,
+        doc_id: str,
+        user_id: Optional[str] = None,
+    ) -> Optional[DocumentRecord]:
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM documents WHERE doc_id = ?",
-                (doc_id,),
-            ).fetchone()
+            if user_id:
+                row = conn.execute(
+                    "SELECT * FROM documents WHERE doc_id = ? AND user_id = ?",
+                    (doc_id, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM documents WHERE doc_id = ?",
+                    (doc_id,),
+                ).fetchone()
         if row is None:
             return None
         return self._row_to_document(row)
 
-    def list_documents(self, subject: Optional[str] = None) -> list[DocumentRecord]:
+    def list_documents(
+        self,
+        subject: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> list[DocumentRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if subject:
+            clauses.append("subject = ?")
+            params.append(subject)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
-            if subject:
-                rows = conn.execute(
-                    "SELECT * FROM documents WHERE subject = ? ORDER BY created_at DESC",
-                    (subject,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM documents ORDER BY created_at DESC"
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM documents {where_sql} ORDER BY created_at DESC",
+                params,
+            ).fetchall()
         return [self._row_to_document(row) for row in rows]
 
     def get_parent_chunks_by_ids(
-        self, parent_ids: Sequence[str]
+        self,
+        parent_ids: Sequence[str],
+        user_id: Optional[str] = None,
     ) -> dict[str, ParentChunkRecord]:
         if not parent_ids:
             return {}
         unique_ids = list(dict.fromkeys(parent_ids))
         placeholders = ",".join("?" for _ in unique_ids)
+        params: list[Any] = list(unique_ids)
+        user_clause = ""
+        if user_id:
+            user_clause = " AND user_id = ?"
+            params.append(user_id)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM parent_chunks WHERE parent_id IN ({placeholders})",
-                unique_ids,
+                f"SELECT * FROM parent_chunks WHERE parent_id IN ({placeholders}){user_clause}",
+                params,
             ).fetchall()
         return {
-            row["parent_id"]: ParentChunkRecord(
-                parent_id=row["parent_id"],
-                doc_id=row["doc_id"],
-                subject=row["subject"],
-                file_name=row["file_name"],
-                page_number=row["page_number"],
-                page_numbers=json.loads(row["page_numbers"]),
-                heading=row["heading"],
-                content=row["content"],
-                token_count=row["token_count"],
-            )
+            row["parent_id"]: self._row_to_parent(row)
             for row in rows
         }
 
@@ -290,9 +535,13 @@ class SQLiteStore:
         self,
         subject: Optional[str] = None,
         doc_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> list[ParentChunkRecord]:
         clauses: list[str] = []
         params: list[Any] = []
+        if user_id:
+            clauses.append("user_id = ?")
+            params.append(user_id)
         if subject:
             clauses.append("subject = ?")
             params.append(subject)
@@ -307,28 +556,19 @@ class SQLiteStore:
                 params,
             ).fetchall()
 
-        return [
-            ParentChunkRecord(
-                parent_id=row["parent_id"],
-                doc_id=row["doc_id"],
-                subject=row["subject"],
-                file_name=row["file_name"],
-                page_number=row["page_number"],
-                page_numbers=json.loads(row["page_numbers"]),
-                heading=row["heading"],
-                content=row["content"],
-                token_count=row["token_count"],
-            )
-            for row in rows
-        ]
+        return [self._row_to_parent(row) for row in rows]
 
     def list_child_chunks(
         self,
         subject: Optional[str] = None,
         doc_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> list[ChildChunkRecord]:
         clauses: list[str] = []
         params: list[Any] = []
+        if user_id:
+            clauses.append("user_id = ?")
+            params.append(user_id)
         if subject:
             clauses.append("subject = ?")
             params.append(subject)
@@ -343,75 +583,735 @@ class SQLiteStore:
                 params,
             ).fetchall()
 
-        return [
-            ChildChunkRecord(
-                child_id=row["child_id"],
-                parent_id=row["parent_id"],
-                doc_id=row["doc_id"],
-                subject=row["subject"],
-                file_name=row["file_name"],
-                page_number=row["page_number"],
-                page_numbers=json.loads(row["page_numbers"]),
-                heading=row["heading"],
-                content=row["content"],
-                token_count=row["token_count"],
-            )
-            for row in rows
-        ]
+        return [self._row_to_child(row) for row in rows]
 
-    def delete_document(self, doc_id: str) -> None:
+    def delete_document(
+        self,
+        doc_id: str,
+        user_id: Optional[str] = None,
+    ) -> int:
         with self._connect() as conn:
-            conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+            if user_id:
+                cur = conn.execute(
+                    "DELETE FROM documents WHERE doc_id = ? AND user_id = ?",
+                    (doc_id, user_id),
+                )
+            else:
+                cur = conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+            return int(cur.rowcount)
 
-    def rename_subject(self, old_subject: str, new_subject: str) -> int:
+    # ── Subjects ──────────────────────────────────────────────────────────────
+
+    def upsert_subject(
+        self,
+        user_id: str,
+        name: str,
+        pinned: Optional[bool] = None,
+    ) -> None:
+        clean = name.strip()
+        if not clean:
+            return
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO subjects (user_id, name, pinned, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, clean, 1 if pinned else 0, created_at),
+            )
+            if pinned is not None:
+                conn.execute(
+                    "UPDATE subjects SET pinned = ? WHERE user_id = ? AND name = ?",
+                    (1 if pinned else 0, user_id, clean),
+                )
+
+    def delete_subject_folder(self, user_id: str, name: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM subjects WHERE user_id = ? AND name = ?",
+                (user_id, name),
+            )
+
+    def rename_subject(
+        self,
+        old_subject: str,
+        new_subject: str,
+        user_id: Optional[str] = None,
+    ) -> int:
         old_prefix = f"[{old_subject} | "
         new_prefix = f"[{new_subject} | "
         with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE documents SET subject = ? WHERE subject = ?",
-                (new_subject, old_subject),
-            )
-            for table in ("parent_chunks", "child_chunks"):
-                conn.execute(
-                    f"""
-                    UPDATE {table}
-                    SET subject = ?,
-                        content = CASE
-                            WHEN substr(content, 1, ?) = ?
-                            THEN ? || substr(content, ? + 1)
-                            ELSE content
-                        END
-                    WHERE subject = ?
-                    """,
-                    (
-                        new_subject,
-                        len(old_prefix),
-                        old_prefix,
-                        new_prefix,
-                        len(old_prefix),
-                        old_subject,
-                    ),
+            if user_id:
+                cur = conn.execute(
+                    "UPDATE documents SET subject = ? WHERE subject = ? AND user_id = ?",
+                    (new_subject, old_subject, user_id),
                 )
+                conn.execute(
+                    "UPDATE conversations SET subject = ? WHERE subject = ? AND user_id = ?",
+                    (new_subject, old_subject, user_id),
+                )
+                conn.execute(
+                    "DELETE FROM subjects WHERE user_id = ? AND name = ?",
+                    (user_id, old_subject),
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO subjects (user_id, name, pinned, created_at)
+                    VALUES (?, ?, 0, ?)
+                    """,
+                    (user_id, new_subject, datetime.now(timezone.utc).isoformat()),
+                )
+                for table in ("parent_chunks", "child_chunks"):
+                    conn.execute(
+                        f"""
+                        UPDATE {table}
+                        SET subject = ?,
+                            content = CASE
+                                WHEN substr(content, 1, ?) = ?
+                                THEN ? || substr(content, ? + 1)
+                                ELSE content
+                            END
+                        WHERE subject = ? AND user_id = ?
+                        """,
+                        (
+                            new_subject,
+                            len(old_prefix),
+                            old_prefix,
+                            new_prefix,
+                            len(old_prefix),
+                            old_subject,
+                            user_id,
+                        ),
+                    )
+            else:
+                cur = conn.execute(
+                    "UPDATE documents SET subject = ? WHERE subject = ?",
+                    (new_subject, old_subject),
+                )
+                for table in ("parent_chunks", "child_chunks"):
+                    conn.execute(
+                        f"""
+                        UPDATE {table}
+                        SET subject = ?,
+                            content = CASE
+                                WHEN substr(content, 1, ?) = ?
+                                THEN ? || substr(content, ? + 1)
+                                ELSE content
+                            END
+                        WHERE subject = ?
+                        """,
+                        (
+                            new_subject,
+                            len(old_prefix),
+                            old_prefix,
+                            new_prefix,
+                            len(old_prefix),
+                            old_subject,
+                        ),
+                    )
             return int(cur.rowcount)
 
-    def get_subject_counts(self) -> list[dict[str, Any]]:
+    def get_subject_counts(
+        self,
+        user_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if user_id:
+                doc_rows = conn.execute(
+                    """
+                    SELECT subject, COUNT(*) AS document_count, COALESCE(SUM(page_count), 0) AS total_pages
+                    FROM documents
+                    WHERE user_id = ?
+                    GROUP BY subject
+                    """,
+                    (user_id,),
+                ).fetchall()
+                chat_rows = conn.execute(
+                    """
+                    SELECT subject, COUNT(*) AS chat_count
+                    FROM conversations
+                    WHERE user_id = ? AND subject IS NOT NULL AND subject != ''
+                    GROUP BY subject
+                    """,
+                    (user_id,),
+                ).fetchall()
+                subj_rows = conn.execute(
+                    "SELECT name, pinned FROM subjects WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+            else:
+                doc_rows = conn.execute(
+                    """
+                    SELECT subject, COUNT(*) AS document_count, COALESCE(SUM(page_count), 0) AS total_pages
+                    FROM documents
+                    GROUP BY subject
+                    """
+                ).fetchall()
+                chat_rows = []
+                subj_rows = []
+
+        merged: dict[str, dict[str, Any]] = {}
+        for row in subj_rows:
+            name = str(row["name"])
+            merged[name] = {
+                "subject": name,
+                "document_count": 0,
+                "total_pages": 0,
+                "chat_count": 0,
+                "pinned": bool(row["pinned"]),
+            }
+        for row in doc_rows:
+            name = str(row["subject"])
+            entry = merged.setdefault(
+                name,
+                {
+                    "subject": name,
+                    "document_count": 0,
+                    "total_pages": 0,
+                    "chat_count": 0,
+                    "pinned": False,
+                },
+            )
+            entry["document_count"] = int(row["document_count"])
+            entry["total_pages"] = int(row["total_pages"])
+        for row in chat_rows:
+            name = str(row["subject"])
+            entry = merged.setdefault(
+                name,
+                {
+                    "subject": name,
+                    "document_count": 0,
+                    "total_pages": 0,
+                    "chat_count": 0,
+                    "pinned": False,
+                },
+            )
+            entry["chat_count"] = int(row["chat_count"])
+
+        return sorted(
+            merged.values(),
+            key=lambda item: (not item["pinned"], item["subject"].lower()),
+        )
+
+    # ── Conversations & Messages ──────────────────────────────────────────────
+
+    def list_conversations(self, user_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            convs = conn.execute(
+                """
+                SELECT * FROM conversations
+                WHERE user_id = ?
+                ORDER BY pinned DESC, updated_at DESC
+                """,
+                (user_id,),
+            ).fetchall()
+            if not convs:
+                return []
+            conv_ids = [str(c["conversation_id"]) for c in convs]
+            placeholders = ",".join("?" for _ in conv_ids)
+            msg_rows = conn.execute(
+                f"""
+                SELECT * FROM messages
+                WHERE user_id = ? AND conversation_id IN ({placeholders})
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                [user_id, *conv_ids],
+            ).fetchall()
+
+        msgs_by_conv: dict[str, list[dict[str, Any]]] = {}
+        for m in msg_rows:
+            cid = str(m["conversation_id"])
+            msgs_by_conv.setdefault(cid, []).append(
+                {
+                    "id": str(m["message_id"]),
+                    "role": str(m["role"]),
+                    "content": str(m["content"]),
+                    "citations": json.loads(m["citations_json"] or "[]"),
+                    "traces": json.loads(m["traces_json"] or "[]"),
+                    "model": m["model"],
+                    "retries": int(m["retries"] or 0),
+                    "created_at": str(m["created_at"]),
+                }
+            )
+
+        return [
+            {
+                "id": str(c["conversation_id"]),
+                "title": str(c["title"]),
+                "subject": c["subject"],
+                "pinned": bool(c["pinned"]),
+                "created_at": str(c["created_at"]),
+                "updated_at": str(c["updated_at"]),
+                "messages": msgs_by_conv.get(str(c["conversation_id"]), []),
+            }
+            for c in convs
+        ]
+
+    def get_conversation(
+        self,
+        conversation_id: str,
+        user_id: str,
+    ) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            c = conn.execute(
+                "SELECT * FROM conversations WHERE conversation_id = ? AND user_id = ?",
+                (conversation_id, user_id),
+            ).fetchone()
+            if c is None:
+                return None
+            msg_rows = conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE conversation_id = ? AND user_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (conversation_id, user_id),
+            ).fetchall()
+        return {
+            "id": str(c["conversation_id"]),
+            "title": str(c["title"]),
+            "subject": c["subject"],
+            "pinned": bool(c["pinned"]),
+            "created_at": str(c["created_at"]),
+            "updated_at": str(c["updated_at"]),
+            "messages": [
+                {
+                    "id": str(m["message_id"]),
+                    "role": str(m["role"]),
+                    "content": str(m["content"]),
+                    "citations": json.loads(m["citations_json"] or "[]"),
+                    "traces": json.loads(m["traces_json"] or "[]"),
+                    "model": m["model"],
+                    "retries": int(m["retries"] or 0),
+                    "created_at": str(m["created_at"]),
+                }
+                for m in msg_rows
+            ],
+        }
+
+    def upsert_conversation(
+        self,
+        conversation_id: str,
+        user_id: str,
+        title: str,
+        subject: Optional[str] = None,
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM conversations WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["user_id"]) != user_id:
+                    raise PermissionError("Conversation belongs to another user.")
+                conn.execute(
+                    """
+                    UPDATE conversations
+                    SET title = ?, subject = COALESCE(?, subject), updated_at = ?
+                    WHERE conversation_id = ? AND user_id = ?
+                    """,
+                    (title, subject, now, conversation_id, user_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO conversations (
+                        conversation_id, user_id, title, subject, pinned, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (conversation_id, user_id, title, subject, 1 if pinned else 0, now, now),
+                )
+        return self.get_conversation(conversation_id, user_id) or {}
+
+    def append_message(
+        self,
+        *,
+        conversation_id: str,
+        user_id: str,
+        role: str,
+        content: str,
+        citations: Sequence[dict[str, Any]] = (),
+        traces: Sequence[dict[str, Any]] = (),
+        model: Optional[str] = None,
+        retries: int = 0,
+        message_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        mid = message_id or str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO messages (
+                    message_id, conversation_id, user_id, role, content,
+                    citations_json, traces_json, model, retries, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    conversation_id,
+                    user_id,
+                    role,
+                    content,
+                    json.dumps(list(citations)),
+                    json.dumps(list(traces)),
+                    model,
+                    retries,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE conversation_id = ? AND user_id = ?",
+                (now, conversation_id, user_id),
+            )
+        return {
+            "id": mid,
+            "role": role,
+            "content": content,
+            "citations": list(citations),
+            "traces": list(traces),
+            "model": model,
+            "retries": retries,
+            "created_at": now,
+        }
+
+    def update_conversation_meta(
+        self,
+        conversation_id: str,
+        user_id: str,
+        title: Optional[str] = None,
+        pinned: Optional[bool] = None,
+    ) -> Optional[dict[str, Any]]:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE conversation_id = ? AND user_id = ?",
+                (conversation_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            new_title = title.strip() if title and title.strip() else str(row["title"])
+            new_pinned = (1 if pinned else 0) if pinned is not None else int(row["pinned"])
+            conn.execute(
+                """
+                UPDATE conversations
+                SET title = ?, pinned = ?, updated_at = ?
+                WHERE conversation_id = ? AND user_id = ?
+                """,
+                (new_title, new_pinned, now, conversation_id, user_id),
+            )
+        return self.get_conversation(conversation_id, user_id)
+
+    def delete_conversation(self, conversation_id: str, user_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM conversations WHERE conversation_id = ? AND user_id = ?",
+                (conversation_id, user_id),
+            )
+            return int(cur.rowcount)
+
+    # ── Flashcard Decks, Study Activity, Feedback & Dashboard ─────────────────
+
+    def save_flashcard_deck(
+        self,
+        *,
+        user_id: str,
+        subject: Optional[str],
+        topic: Optional[str],
+        cards: Sequence[dict[str, Any]],
+        topic_links: Sequence[dict[str, Any]],
+    ) -> str:
+        deck_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO flashcard_decks (
+                    deck_id, user_id, subject, topic, cards_json, topic_links_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    deck_id,
+                    user_id,
+                    subject,
+                    topic,
+                    json.dumps(list(cards)),
+                    json.dumps(list(topic_links)),
+                    now,
+                ),
+            )
+        return deck_id
+
+    def list_flashcard_decks(self, user_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT subject, COUNT(*) AS document_count, COALESCE(SUM(page_count), 0) AS total_pages
-                FROM documents
-                GROUP BY subject
-                ORDER BY subject COLLATE NOCASE ASC
-                """
+                SELECT * FROM flashcard_decks
+                WHERE user_id = ?
+                ORDER BY created_at DESC
+                LIMIT 25
+                """,
+                (user_id,),
             ).fetchall()
         return [
             {
-                "subject": str(row["subject"]),
-                "document_count": int(row["document_count"]),
-                "total_pages": int(row["total_pages"]),
+                "deck_id": str(r["deck_id"]),
+                "subject": r["subject"],
+                "topic": r["topic"],
+                "cards": json.loads(r["cards_json"] or "[]"),
+                "topic_links": json.loads(r["topic_links_json"] or "[]"),
+                "created_at": str(r["created_at"]),
             }
-            for row in rows
+            for r in rows
         ]
+
+    def log_study_activity(
+        self,
+        *,
+        user_id: str,
+        activity_type: str,
+        subject: Optional[str] = None,
+        topic: Optional[str] = None,
+        score: Optional[float] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        activity_id = str(uuid.uuid4())
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO study_activity (
+                    activity_id, user_id, activity_type, subject, topic, score, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    activity_id,
+                    user_id,
+                    activity_type,
+                    subject,
+                    topic,
+                    score,
+                    json.dumps(metadata or {}),
+                    created_at,
+                ),
+            )
+        return {
+            "activity_id": activity_id,
+            "activity_type": activity_type,
+            "subject": subject,
+            "topic": topic,
+            "score": score,
+            "created_at": created_at,
+        }
+
+    def log_feedback(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        retrieved_chunks: Sequence[dict[str, Any]],
+        answer: str,
+        rating: int,
+        conversation_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+        citation_confidence: Optional[float] = None,
+        grounded: bool = True,
+    ) -> dict[str, Any]:
+        feedback_id = str(uuid.uuid4())
+        created_at = datetime.now(timezone.utc).isoformat()
+        norm_rating = 1 if rating >= 0 else -1
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO feedback (
+                    feedback_id, user_id, conversation_id, message_id,
+                    query, retrieved_chunks_json, answer, rating,
+                    citation_confidence, grounded, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    feedback_id,
+                    user_id,
+                    conversation_id,
+                    message_id,
+                    query,
+                    json.dumps(list(retrieved_chunks)),
+                    answer,
+                    norm_rating,
+                    citation_confidence,
+                    1 if grounded else 0,
+                    created_at,
+                ),
+            )
+        return {
+            "feedback_id": feedback_id,
+            "rating": norm_rating,
+            "created_at": created_at,
+        }
+
+    def list_feedback(self, user_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM feedback WHERE user_id = ? ORDER BY created_at DESC",
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "feedback_id": str(r["feedback_id"]),
+                "conversation_id": r["conversation_id"],
+                "message_id": r["message_id"],
+                "query": str(r["query"]),
+                "retrieved_chunks": json.loads(r["retrieved_chunks_json"] or "[]"),
+                "answer": str(r["answer"]),
+                "rating": int(r["rating"]),
+                "citation_confidence": r["citation_confidence"],
+                "grounded": bool(r["grounded"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def get_dashboard_summary(self, user_id: str) -> dict[str, Any]:
+        subjects = self.get_subject_counts(user_id=user_id)
+        with self._connect() as conn:
+            activities = conn.execute(
+                "SELECT * FROM study_activity WHERE user_id = ? ORDER BY created_at DESC",
+                (user_id,),
+            ).fetchall()
+            fb_rows = conn.execute(
+                "SELECT rating, citation_confidence, grounded FROM feedback WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+
+        active_dates = sorted(
+            {str(a["created_at"])[:10] for a in activities if a["created_at"]},
+            reverse=True,
+        )
+        streak_days = 0
+        if active_dates:
+            date_set = set(active_dates)
+            today = datetime.now(timezone.utc).date()
+            cursor = today if today.isoformat() in date_set else today - timedelta(days=1)
+            while cursor.isoformat() in date_set:
+                streak_days += 1
+                cursor -= timedelta(days=1)
+
+        cards_mastered = 0
+        cards_review_again = 0
+        quiz_scores: list[float] = []
+        chat_confidences: list[float] = []
+        grounded_chats = 0
+        total_chats = 0
+
+        weak_map: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in activities:
+            atype = str(row["activity_type"])
+            subj = str(row["subject"] or "General")
+            topic = str(row["topic"] or "").strip()
+            meta = json.loads(row["metadata_json"] or "{}")
+
+            if atype == "flashcard_got_it":
+                cards_mastered += 1
+                if topic:
+                    key = (subj, topic)
+                    if key in weak_map:
+                        weak_map[key]["mastered_count"] += 1
+            elif atype == "flashcard_review_again":
+                cards_review_again += 1
+                label = topic or f"{subj} Flashcards"
+                key = (subj, label)
+                entry = weak_map.setdefault(
+                    key,
+                    {
+                        "subject": subj,
+                        "topic": label,
+                        "review_again_count": 0,
+                        "mastered_count": 0,
+                        "low_quiz_count": 0,
+                    },
+                )
+                entry["review_again_count"] += 1
+            elif atype == "quiz":
+                score_val = float(row["score"]) if row["score"] is not None else 0.0
+                quiz_scores.append(score_val)
+                if score_val < 70.0:
+                    label = topic or f"{subj} Quiz"
+                    key = (subj, label)
+                    entry = weak_map.setdefault(
+                        key,
+                        {
+                            "subject": subj,
+                            "topic": label,
+                            "review_again_count": 0,
+                            "mastered_count": 0,
+                            "low_quiz_count": 0,
+                        },
+                    )
+                    entry["low_quiz_count"] += 1
+            elif atype == "chat":
+                total_chats += 1
+                if meta.get("grounded", True):
+                    grounded_chats += 1
+                if row["score"] is not None:
+                    chat_confidences.append(float(row["score"]))
+
+        weak_areas = []
+        for entry in weak_map.values():
+            priority = (
+                entry["review_again_count"] * 2
+                + entry["low_quiz_count"] * 3
+                - entry["mastered_count"]
+            )
+            if entry["review_again_count"] > 0 or entry["low_quiz_count"] > 0:
+                weak_areas.append({**entry, "priority": max(1, priority)})
+        weak_areas.sort(key=lambda w: w["priority"], reverse=True)
+
+        thumbs_up = sum(1 for f in fb_rows if int(f["rating"]) > 0)
+        thumbs_down = sum(1 for f in fb_rows if int(f["rating"]) < 0)
+        fb_confidences = [
+            float(f["citation_confidence"])
+            for f in fb_rows
+            if f["citation_confidence"] is not None
+        ]
+        all_confidences = chat_confidences + fb_confidences
+        avg_conf = (
+            round(sum(all_confidences) / len(all_confidences), 3)
+            if all_confidences
+            else 0.0
+        )
+
+        total_eval = total_chats + len(fb_rows)
+        grounded_total = grounded_chats + sum(1 for f in fb_rows if int(f["grounded"]) == 1)
+        groundedness_rate = (
+            round((grounded_total / total_eval) * 100.0, 1) if total_eval > 0 else 100.0
+        )
+
+        return {
+            "subjects": subjects,
+            "streak_days": streak_days,
+            "total_active_days": len(active_dates),
+            "cards_mastered": cards_mastered,
+            "cards_review_again": cards_review_again,
+            "quizzes_scored": len(quiz_scores),
+            "avg_quiz_score": (
+                round(sum(quiz_scores) / len(quiz_scores), 1)
+                if quiz_scores
+                else None
+            ),
+            "weak_areas": weak_areas[:8],
+            "evaluation": {
+                "avg_citation_confidence": avg_conf,
+                "groundedness_rate": groundedness_rate,
+                "total_answers": total_eval,
+                "thumbs_up": thumbs_up,
+                "thumbs_down": thumbs_down,
+                "feedback_total": thumbs_up + thumbs_down,
+            },
+        }
+
+    # ── Shares & Stats ────────────────────────────────────────────────────────
 
     def save_share(
         self,
@@ -419,15 +1319,16 @@ class SQLiteStore:
         title: str,
         subject: Optional[str],
         messages: Sequence[dict[str, Any]],
+        user_id: str = "default",
     ) -> dict[str, Any]:
         created_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO shares (share_id, title, subject, messages_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO shares (share_id, user_id, title, subject, messages_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (share_id, title, subject, json.dumps(list(messages)), created_at),
+                (share_id, user_id, title, subject, json.dumps(list(messages)), created_at),
             )
         return {
             "share_id": share_id,
@@ -453,11 +1354,22 @@ class SQLiteStore:
             "created_at": str(row["created_at"]),
         }
 
-    def get_stats(self) -> dict[str, int]:
+    def get_stats(self, user_id: Optional[str] = None) -> dict[str, int]:
         with self._connect() as conn:
-            docs_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-            parents_count = conn.execute("SELECT COUNT(*) FROM parent_chunks").fetchone()[0]
-            children_count = conn.execute("SELECT COUNT(*) FROM child_chunks").fetchone()[0]
+            if user_id:
+                docs_count = conn.execute(
+                    "SELECT COUNT(*) FROM documents WHERE user_id = ?", (user_id,)
+                ).fetchone()[0]
+                parents_count = conn.execute(
+                    "SELECT COUNT(*) FROM parent_chunks WHERE user_id = ?", (user_id,)
+                ).fetchone()[0]
+                children_count = conn.execute(
+                    "SELECT COUNT(*) FROM child_chunks WHERE user_id = ?", (user_id,)
+                ).fetchone()[0]
+            else:
+                docs_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+                parents_count = conn.execute("SELECT COUNT(*) FROM parent_chunks").fetchone()[0]
+                children_count = conn.execute("SELECT COUNT(*) FROM child_chunks").fetchone()[0]
         return {
             "documents_count": int(docs_count),
             "parent_chunks_count": int(parents_count),
@@ -476,4 +1388,36 @@ class SQLiteStore:
             ocr_pages=json.loads(row["ocr_pages"]),
             warnings=json.loads(row["warnings"]),
             created_at=row["created_at"],
+            user_id=str(row["user_id"]) if "user_id" in row.keys() else "default",
+        )
+
+    @staticmethod
+    def _row_to_parent(row: sqlite3.Row) -> ParentChunkRecord:
+        return ParentChunkRecord(
+            parent_id=row["parent_id"],
+            doc_id=row["doc_id"],
+            subject=row["subject"],
+            file_name=row["file_name"],
+            page_number=row["page_number"],
+            page_numbers=json.loads(row["page_numbers"]),
+            heading=row["heading"],
+            content=row["content"],
+            token_count=row["token_count"],
+            user_id=str(row["user_id"]) if "user_id" in row.keys() else "default",
+        )
+
+    @staticmethod
+    def _row_to_child(row: sqlite3.Row) -> ChildChunkRecord:
+        return ChildChunkRecord(
+            child_id=row["child_id"],
+            parent_id=row["parent_id"],
+            doc_id=row["doc_id"],
+            subject=row["subject"],
+            file_name=row["file_name"],
+            page_number=row["page_number"],
+            page_numbers=json.loads(row["page_numbers"]),
+            heading=row["heading"],
+            content=row["content"],
+            token_count=row["token_count"],
+            user_id=str(row["user_id"]) if "user_id" in row.keys() else "default",
         )

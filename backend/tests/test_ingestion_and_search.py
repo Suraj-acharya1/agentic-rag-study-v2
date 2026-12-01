@@ -104,6 +104,7 @@ def test_ingest_multipage_pdf_and_search_exact_page_metadata(tmp_path: Path) -> 
         sqlite_path=tmp_path / "data" / "metadata.db",
         pdf_storage_dir=tmp_path / "data" / "pdfs",
         embedding_model="test-deterministic",
+        auth_required=False,
     )
     parser = PDFParser(
         ocr_fn=lambda _img_bytes: "Scanned Diagram Notes\n\nBragg diffraction peaks satisfy n lambda = 2 d sin theta."
@@ -248,6 +249,7 @@ def test_reject_pdf_over_250_pages_with_http_400(tmp_path: Path) -> None:
         sqlite_path=tmp_path / "data" / "metadata.db",
         pdf_storage_dir=tmp_path / "data" / "pdfs",
         embedding_model="test-deterministic",
+        auth_required=False,
     )
     app = create_app(
         settings=settings,
@@ -335,6 +337,7 @@ def test_qdrant_cloud_mode_and_local_default(tmp_path: Path, monkeypatch) -> Non
     assert cloud_indexer.client.payload_indexes == [
         ("rag_child_chunks", "doc_id"),
         ("rag_child_chunks", "subject"),
+        ("rag_child_chunks", "user_id"),
     ]
 
 
@@ -426,6 +429,7 @@ def test_gemini_api_embedder_and_collection_recreation(tmp_path: Path, monkeypat
             gemini_api_key="test-gemini-key",
             enable_reranker=False,
             enable_startup_warmup=True,
+            auth_required=False,
         )
     )
     with TestClient(app) as client:
