@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     jwt_secret: Optional[str] = None
     jwt_expire_hours: int = 24
     jwt_remember_days: int = 30
+    resend_api_key: Optional[str] = None
+    brevo_api_key: Optional[str] = None
+    mail_from_email: str = "noreply@studyrag.app"
     rate_limit_default: str = "120/minute"
     rate_limit_auth: str = "20/minute"
 

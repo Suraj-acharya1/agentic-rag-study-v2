@@ -132,6 +132,14 @@ class SQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_users_email
                     ON users(email);
 
+                CREATE TABLE IF NOT EXISTS password_resets (
+                    email TEXT PRIMARY KEY,
+                    code_hash TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS subjects (
                     user_id TEXT NOT NULL,
                     name TEXT NOT NULL,
@@ -412,6 +420,92 @@ class SQLiteStore:
             password_hash=str(row["password_hash"]),
             created_at=str(row["created_at"]),
         )
+
+    def update_user_password(
+        self,
+        email: str,
+        password_hash: str,
+    ) -> Optional[UserRecord]:
+        clean = (email or "").strip().lower()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE email = ?",
+                (password_hash, clean),
+            )
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (clean,),
+            ).fetchone()
+        if row is None:
+            return None
+        return UserRecord(
+            user_id=str(row["user_id"]),
+            email=str(row["email"]),
+            display_name=str(row["display_name"]),
+            password_hash=str(row["password_hash"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def save_password_reset(
+        self,
+        *,
+        email: str,
+        code_hash: str,
+        expires_at: str,
+    ) -> None:
+        clean = (email or "").strip().lower()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO password_resets (email, code_hash, expires_at, attempts, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    code_hash = excluded.code_hash,
+                    expires_at = excluded.expires_at,
+                    attempts = 0,
+                    created_at = excluded.created_at
+                """,
+                (clean, code_hash, expires_at, now),
+            )
+
+    def get_password_reset(self, email: str) -> Optional[dict[str, Any]]:
+        clean = (email or "").strip().lower()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM password_resets WHERE email = ?",
+                (clean,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "email": str(row["email"]),
+            "code_hash": str(row["code_hash"]),
+            "expires_at": str(row["expires_at"]),
+            "attempts": int(row["attempts"]),
+            "created_at": str(row["created_at"]),
+        }
+
+    def increment_password_reset_attempts(self, email: str) -> int:
+        clean = (email or "").strip().lower()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE password_resets SET attempts = attempts + 1 WHERE email = ?",
+                (clean,),
+            )
+            row = conn.execute(
+                "SELECT attempts FROM password_resets WHERE email = ?",
+                (clean,),
+            ).fetchone()
+        return int(row["attempts"]) if row is not None else 0
+
+    def delete_password_reset(self, email: str) -> None:
+        clean = (email or "").strip().lower()
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM password_resets WHERE email = ?",
+                (clean,),
+            )
 
     # ── Documents & Chunks ────────────────────────────────────────────────────
 

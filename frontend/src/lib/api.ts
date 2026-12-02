@@ -139,6 +139,43 @@ export async function fetchMe(): Promise<AuthUser> {
   return res.json();
 }
 
+export async function forgotPassword(email: string): Promise<{
+  status: string;
+  message: string;
+  delivery: string;
+  dev_notice?: string | null;
+}> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/auth/forgot-password`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    },
+    { skipUnauthorizedCallback: true }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function resetPassword(params: {
+  email: string;
+  code: string;
+  new_password: string;
+}): Promise<{ status: string; message: string }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/auth/reset-password`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    },
+    { skipUnauthorizedCallback: true }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
 // ── Core Health & Documents ───────────────────────────────────────────────────
 
 export async function fetchHealth(): Promise<HealthResponse> {

@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 import math
+import re
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, get_args, get_origin
 
@@ -63,11 +64,15 @@ from app.auth import (
     QdrantUserStore,
     create_access_token,
     extract_display_name,
+    generate_reset_otp,
     get_current_user,
     hash_password,
+    hash_reset_code,
     normalize_email,
     resolve_jwt_secret,
+    send_password_reset_email,
     verify_password,
+    verify_reset_code,
 )
 from app.agent.llm_router import (
     LLMMode,
@@ -178,6 +183,16 @@ class AuthRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=254)
     password: str = Field(..., min_length=6, max_length=128)
     remember_me: bool = True
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    code: str = Field(..., min_length=6, max_length=12)
+    new_password: str = Field(..., min_length=6, max_length=128)
 
 
 class AuthUserResponse(BaseModel):
@@ -767,6 +782,166 @@ def create_app(
     async def logout(response: Response) -> Dict[str, str]:
         response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
         return {"status": "logged_out"}
+
+    @app.post("/auth/forgot-password")
+    @limiter.limit(cfg.rate_limit_auth)
+    async def forgot_password(
+        request: Request,
+        payload: ForgotPasswordRequest,
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        qdrant_user_store: Optional[QdrantUserStore] = app.state.qdrant_user_store
+        try:
+            clean_email = normalize_email(payload.email)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        user_row = store.get_user_by_email(clean_email)
+        if user_row is None and qdrant_user_store is not None:
+            remote = qdrant_user_store.get_user_by_email(clean_email)
+            if remote is not None:
+                user_row = store.upsert_user(
+                    user_id=remote["user_id"],
+                    email=remote["email"],
+                    display_name=remote["display_name"],
+                    password_hash=remote["password_hash"],
+                    created_at=remote["created_at"],
+                )
+
+        if user_row is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No account found for this email — please click Create Account",
+            )
+
+        otp_code = generate_reset_otp()
+        code_hash = hash_reset_code(clean_email, otp_code)
+        expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        store.save_password_reset(
+            email=clean_email,
+            code_hash=code_hash,
+            expires_at=expires_at,
+        )
+
+        try:
+            delivery_info = await send_password_reset_email(
+                to_email=clean_email,
+                code=otp_code,
+                resend_api_key=cfg.resend_api_key,
+                brevo_api_key=cfg.brevo_api_key,
+                mail_from_email=cfg.mail_from_email,
+            )
+        except Exception as exc:
+            safe_err = sanitize_error_message(
+                exc, secrets=(cfg.resend_api_key, cfg.brevo_api_key)
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not send verification email: {safe_err}",
+            ) from exc
+
+        return {
+            "status": "ok",
+            "message": "6-digit code sent to your email",
+            "delivery": delivery_info["delivery"],
+            "dev_notice": delivery_info.get("dev_notice"),
+        }
+
+    @app.post("/auth/reset-password")
+    @limiter.limit(cfg.rate_limit_auth)
+    async def reset_password(
+        request: Request,
+        payload: ResetPasswordRequest,
+    ) -> Dict[str, str]:
+        store: SQLiteStore = app.state.store
+        qdrant_user_store: Optional[QdrantUserStore] = app.state.qdrant_user_store
+        try:
+            clean_email = normalize_email(payload.email)
+            new_pw_hash = hash_password(payload.new_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        clean_code = (payload.code or "").strip()
+        if not re.fullmatch(r"\d{6}", clean_code):
+            raise HTTPException(
+                status_code=400,
+                detail="Please enter a valid 6-digit verification code.",
+            )
+
+        user_row = store.get_user_by_email(clean_email)
+        if user_row is None and qdrant_user_store is not None:
+            remote = qdrant_user_store.get_user_by_email(clean_email)
+            if remote is not None:
+                user_row = store.upsert_user(
+                    user_id=remote["user_id"],
+                    email=remote["email"],
+                    display_name=remote["display_name"],
+                    password_hash=remote["password_hash"],
+                    created_at=remote["created_at"],
+                )
+        if user_row is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No account found for this email — please click Create Account",
+            )
+
+        reset_row = store.get_password_reset(clean_email)
+        if reset_row is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No active reset code found. Please request a new 6-digit code.",
+            )
+
+        try:
+            exp_dt = datetime.fromisoformat(reset_row["expires_at"])
+        except Exception:
+            exp_dt = datetime.now(timezone.utc) - timedelta(seconds=1)
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > exp_dt:
+            store.delete_password_reset(clean_email)
+            raise HTTPException(
+                status_code=400,
+                detail="Verification code has expired. Please request a new code.",
+            )
+
+        if int(reset_row["attempts"]) >= 5:
+            raise HTTPException(
+                status_code=429,
+                detail="Maximum verification attempts (5) exceeded. Please request a new code.",
+            )
+
+        if not verify_reset_code(clean_email, clean_code, reset_row["code_hash"]):
+            attempts = store.increment_password_reset_attempts(clean_email)
+            remaining = max(0, 5 - attempts)
+            if remaining == 0:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Maximum verification attempts (5) exceeded. Please request a new code.",
+                )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid verification code ({remaining} attempt{'' if remaining == 1 else 's'} remaining).",
+            )
+
+        updated = store.update_user_password(clean_email, new_pw_hash)
+        store.delete_password_reset(clean_email)
+        if updated is not None and qdrant_user_store is not None:
+            try:
+                qdrant_user_store.upsert_user(
+                    user_id=updated.user_id,
+                    email=updated.email,
+                    display_name=updated.display_name,
+                    password_hash=updated.password_hash,
+                    created_at=updated.created_at,
+                )
+            except Exception as exc:
+                logger.warning("Failed syncing reset password to Qdrant Cloud (%s)", exc)
+
+        return {
+            "status": "ok",
+            "message": "Password reset successful. Sign in with your new password.",
+        }
 
     @app.get("/auth/me", response_model=AuthUserResponse)
     async def auth_me(user: AuthUser = Depends(get_current_user)) -> AuthUserResponse:

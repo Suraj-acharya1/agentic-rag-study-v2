@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import os
 import re
+import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import bcrypt
+import httpx
 import jwt
 from fastapi import HTTPException, Request, status
 
@@ -208,6 +211,109 @@ def verify_password(password: str, password_hash: str) -> bool:
         return bcrypt.checkpw(pw_bytes, password_hash.encode("utf-8"))
     except Exception:
         return False
+
+
+def generate_reset_otp() -> str:
+    """Generate a cryptographically random 6-digit verification code (100000-999999)."""
+    return f"{secrets.randbelow(900000) + 100000}"
+
+
+def hash_reset_code(email: str, code: str) -> str:
+    clean_email = (email or "").strip().lower()
+    clean_code = (code or "").strip()
+    return hashlib.sha256(f"{clean_email}:{clean_code}".encode("utf-8")).hexdigest()
+
+
+def verify_reset_code(email: str, code: str, expected_hash: str) -> bool:
+    candidate_hash = hash_reset_code(email, code)
+    return hmac.compare_digest(candidate_hash, expected_hash or "")
+
+
+async def send_password_reset_email(
+    *,
+    to_email: str,
+    code: str,
+    resend_api_key: Optional[str] = None,
+    brevo_api_key: Optional[str] = None,
+    mail_from_email: str = "noreply@studyrag.app",
+) -> dict[str, Any]:
+    """
+    Dispatch a 6-digit password reset code via Resend or Brevo HTTP APIs.
+    Falls back cleanly to logging in the backend console for local dev when no provider key is set.
+    """
+    subject = "Your StudyRAG Password Reset Code"
+    text_body = (
+        f"Your StudyRAG 6-digit password reset code is: {code}\n\n"
+        "This code expires in 10 minutes. If you did not request a reset, you can ignore this email."
+    )
+    html_body = (
+        "<div style='font-family:sans-serif;max-width:460px;margin:0 auto;padding:20px;'>"
+        "<h2>StudyRAG Password Reset</h2>"
+        "<p>Use the 6-digit verification code below to reset your password (valid for 10 minutes):</p>"
+        f"<div style='font-size:28px;font-weight:700;letter-spacing:6px;padding:14px 18px;"
+        f"background:#f1f5f9;border-radius:10px;text-align:center;'>{code}</div>"
+        "<p style='color:#64748b;font-size:12px;margin-top:16px;'>If you didn't request this reset, please ignore this email.</p>"
+        "</div>"
+    )
+
+    resend_key = (resend_api_key or "").strip()
+    brevo_key = (brevo_api_key or "").strip()
+    sender_email = (mail_from_email or "noreply@studyrag.app").strip()
+
+    if resend_key:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {resend_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "from": sender_email,
+                    "to": [to_email],
+                    "subject": subject,
+                    "text": text_body,
+                    "html": html_body,
+                },
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Resend email delivery failed (HTTP {resp.status_code}): {resp.text[:200]}"
+                )
+        return {"delivery": "resend", "sent": True, "dev_notice": None}
+
+    if brevo_key:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(
+                "https://api.brevo.com/v3/smtp/email",
+                headers={
+                    "api-key": brevo_key,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "sender": {"name": "StudyRAG", "email": sender_email},
+                    "to": [{"email": to_email}],
+                    "subject": subject,
+                    "textContent": text_body,
+                    "htmlContent": html_body,
+                },
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Brevo email delivery failed (HTTP {resp.status_code}): {resp.text[:200]}"
+                )
+        return {"delivery": "brevo", "sent": True, "dev_notice": None}
+
+    logger.warning(
+        "[DEV PASSWORD RESET] Email: %s | 6-digit OTP: %s (expires in 10 minutes)",
+        to_email,
+        code,
+    )
+    return {
+        "delivery": "dev_console",
+        "sent": False,
+        "dev_notice": "Local dev mode: no RESEND_API_KEY/BREVO_API_KEY set — check backend console logs for the 6-digit code.",
+    }
 
 
 def resolve_jwt_secret(

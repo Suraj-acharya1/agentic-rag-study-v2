@@ -385,3 +385,159 @@ def test_token_budget_20k_cap_and_http_413_recovery(tmp_path: Path) -> None:
         assert "hybrid_retriever" in trace_nodes
         assert captured_prompts
         assert len(captured_prompts[0]) <= 21000
+
+
+def test_forgot_password_otp_reset_and_qdrant_sync(tmp_path: Path, monkeypatch: Any) -> None:
+    from datetime import datetime, timedelta, timezone
+    from app import auth as auth_mod
+
+    shared_cloud_qdrant = _FakeCloudQdrant()
+    monkeypatch.setattr(indexer_mod, "QdrantClient", lambda **_kw: shared_cloud_qdrant)
+
+    sent_emails: list[dict[str, Any]] = []
+
+    async def _fake_post(self: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+        sent_emails.append({"url": url, "json": kwargs.get("json"), "headers": kwargs.get("headers")})
+        return httpx.Response(200, json={"id": "msg_resend_1"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+
+    def _cloud_settings(run_dir: Path, resend_key: str | None = "re_test_key") -> Settings:
+        return Settings(
+            _env_file=None,
+            data_dir=run_dir,
+            sqlite_path=run_dir / "metadata.db",
+            pdf_storage_dir=run_dir / "pdfs",
+            qdrant_mode="cloud",
+            qdrant_url="https://example.cloud.qdrant.io",
+            qdrant_api_key="test-qdrant-cloud-key",
+            embedding_model="test-deterministic",
+            auth_required=True,
+            jwt_secret=None,
+            resend_api_key=resend_key,
+            mail_from_email="noreply@studyrag.app",
+            rate_limit_auth="100/minute",
+        )
+
+    app1 = create_app(
+        settings=_cloud_settings(tmp_path / "pw_boot_1", resend_key="re_test_key"),
+        embedder=DeterministicHashEmbedder(),
+    )
+    with TestClient(app1) as client1:
+        signup = client1.post(
+            "/auth/signup",
+            json={"email": "Suraj.Reset@Gmail.com", "password": "oldpassword123"},
+        )
+        assert signup.status_code == 200
+
+        # Unknown email returns clear 404
+        missing = client1.post(
+            "/auth/forgot-password",
+            json={"email": "nobody@gmail.com"},
+        )
+        assert missing.status_code == 404
+
+        # Forgot-password with mixed case/spaces sends 6-digit OTP via Resend
+        fp_resp = client1.post(
+            "/auth/forgot-password",
+            json={"email": "  suraj.reset@GMAIL.com "},
+        )
+        assert fp_resp.status_code == 200, fp_resp.text
+        body = fp_resp.json()
+        assert body["message"] == "6-digit code sent to your email"
+        assert body["delivery"] == "resend"
+        assert len(sent_emails) == 1
+        assert sent_emails[0]["url"] == "https://api.resend.com/emails"
+        html_body = sent_emails[0]["json"]["html"]
+
+        # Extract the 6-digit OTP from the outgoing email HTML
+        import re
+        match = re.search(r"\b(\d{6})\b", html_body)
+        assert match is not None
+        otp_code = match.group(1)
+
+        # Wrong code increments attempts and blocks on the 5th failure
+        wrong_code = "000000" if otp_code != "000000" else "999999"
+        for i in range(4):
+            bad = client1.post(
+                "/auth/reset-password",
+                json={"email": "suraj.reset@gmail.com", "code": wrong_code, "new_password": "newpassword123"},
+            )
+            assert bad.status_code == 400
+            assert "remaining" in bad.json()["detail"]
+
+        locked = client1.post(
+            "/auth/reset-password",
+            json={"email": "suraj.reset@gmail.com", "code": wrong_code, "new_password": "newpassword123"},
+        )
+        assert locked.status_code == 429
+
+    # Dev console fallback (no email keys) + expiry check + valid reset syncing to Qdrant Cloud
+    import app.main as main_mod
+    monkeypatch.setattr(main_mod, "generate_reset_otp", lambda: "482915")
+    app2 = create_app(
+        settings=_cloud_settings(tmp_path / "pw_boot_2", resend_key=None),
+        embedder=DeterministicHashEmbedder(),
+    )
+    with TestClient(app2) as client2:
+        # Hydrates from Qdrant Cloud even on fresh SQLite
+        fp_dev = client2.post(
+            "/auth/forgot-password",
+            json={"email": "suraj.reset@gmail.com"},
+        )
+        assert fp_dev.status_code == 200, fp_dev.text
+        assert fp_dev.json()["delivery"] == "dev_console"
+        assert fp_dev.json()["dev_notice"]
+
+        # Expired code rejected with 400
+        with app2.state.store._connect() as conn:
+            expired_ts = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+            conn.execute(
+                "UPDATE password_resets SET expires_at = ? WHERE email = ?;",
+                (expired_ts, "suraj.reset@gmail.com"),
+            )
+        exp_resp = client2.post(
+            "/auth/reset-password",
+            json={"email": "suraj.reset@gmail.com", "code": "482915", "new_password": "newpassword123"},
+        )
+        assert exp_resp.status_code == 400
+        assert "expired" in exp_resp.json()["detail"].lower()
+
+        # Request fresh code and reset password
+        fp_fresh = client2.post(
+            "/auth/forgot-password",
+            json={"email": "suraj.reset@gmail.com"},
+        )
+        assert fp_fresh.status_code == 200
+
+        ok_reset = client2.post(
+            "/auth/reset-password",
+            json={"email": "suraj.reset@gmail.com", "code": "482915", "new_password": "newpassword123"},
+        )
+        assert ok_reset.status_code == 200, ok_reset.text
+
+        # Old password rejected, new password accepted
+        old_login = client2.post(
+            "/auth/login",
+            json={"email": "suraj.reset@gmail.com", "password": "oldpassword123"},
+        )
+        assert old_login.status_code == 401
+
+        new_login = client2.post(
+            "/auth/login",
+            json={"email": "suraj.reset@gmail.com", "password": "newpassword123"},
+        )
+        assert new_login.status_code == 200
+
+    # Boot 3: Wipe SQLite again — verify the NEW password persisted in Qdrant Cloud
+    app3 = create_app(
+        settings=_cloud_settings(tmp_path / "pw_boot_3", resend_key=None),
+        embedder=DeterministicHashEmbedder(),
+    )
+    with TestClient(app3) as client3:
+        assert app3.state.store.get_user_by_email("suraj.reset@gmail.com") is None
+        cloud_login = client3.post(
+            "/auth/login",
+            json={"email": "suraj.reset@gmail.com", "password": "newpassword123"},
+        )
+        assert cloud_login.status_code == 200, cloud_login.text
