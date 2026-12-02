@@ -652,7 +652,8 @@ export default function HomePage() {
                   )
                 );
                 if (
-                  updated.status === "ready_for_chat" &&
+                  (updated.status === "ready_bm25" ||
+                    updated.status === "ready_for_chat") &&
                   updated.result &&
                   !notifiedReady
                 ) {

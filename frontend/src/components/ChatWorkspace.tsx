@@ -405,6 +405,7 @@ export function ChatWorkspace({
           j.status === "queued" ||
           j.status === "parsing" ||
           j.status === "chunking" ||
+          j.status === "ready_bm25" ||
           j.status === "ready_for_chat" ||
           j.status === "indexing"
       ),

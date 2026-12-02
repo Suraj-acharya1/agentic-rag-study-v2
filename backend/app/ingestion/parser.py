@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import logging
 import re
 from dataclasses import dataclass, field
@@ -111,7 +112,9 @@ class PDFParser:
         max_pages: int = 250,
         fast_extract_threshold: int = 60,
         gemini_api_key: Optional[str] = None,
-        vision_models: Sequence[str] = ("gemini-2.5-flash", "gemini-2.0-flash"),
+        vision_models: Sequence[str] = ("gemini-3.8-flash", "gemini-2.5-flash"),
+        vision_timeout_s: float = 10.0,
+        max_image_width: int = 1280,
         logical_page_chars: int = 3500,
     ) -> None:
         self.min_text_chars = min_text_chars
@@ -121,6 +124,8 @@ class PDFParser:
         self.fast_extract_threshold = fast_extract_threshold
         self.gemini_api_key = gemini_api_key
         self.vision_models = tuple(vision_models)
+        self.vision_timeout_s = max(1.0, float(vision_timeout_s))
+        self.max_image_width = max(320, int(max_image_width))
         self.logical_page_chars = max(800, logical_page_chars)
         self._rapidocr_engine = None
         self._rapidocr_checked = False
@@ -165,10 +170,8 @@ class PDFParser:
             if page_count > self.max_pages:
                 raise PDFPageLimitError(page_count, self.max_pages)
 
-            if page_count > self.fast_extract_threshold:
-                raw_pages = self._extract_fast_blocks_pages(doc)
-            else:
-                raw_pages = self._extract_markdown_pages(doc)
+            # Fast page.get_text("text") preserves 1-indexed pages cleanly in <100ms
+            raw_pages = self._extract_fast_text_pages(doc)
 
             parsed_pages: list[ParsedPage] = []
             scanned_pages: list[int] = []
@@ -504,6 +507,40 @@ class PDFParser:
         blocks = [b.strip() for b in re.split(r"\n{2,}", normalized) if b.strip()]
         return self._paginate_blocks(blocks, subject=subject, resolved_name=resolved_name)
 
+    def _resize_image_if_needed(
+        self,
+        img_bytes: bytes,
+        ext: str,
+        default_mime: str,
+    ) -> tuple[bytes, str]:
+        """Resize oversized images to <= max_image_width (default 1280px) before Vision/OCR."""
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(img_bytes)) as img:
+                if img.width <= self.max_image_width:
+                    return img_bytes, default_mime
+                ratio = self.max_image_width / float(img.width)
+                new_height = max(1, int(round(img.height * ratio)))
+                resized = img.resize(
+                    (self.max_image_width, new_height),
+                    Image.Resampling.LANCZOS,
+                )
+                out = io.BytesIO()
+                if ext in {".jpg", ".jpeg"}:
+                    if resized.mode in ("RGBA", "P", "LA"):
+                        resized = resized.convert("RGB")
+                    resized.save(out, format="JPEG", quality=88, optimize=True)
+                    return out.getvalue(), "image/jpeg"
+                if ext == ".webp":
+                    resized.save(out, format="WEBP", quality=88)
+                    return out.getvalue(), "image/webp"
+                resized.save(out, format="PNG", optimize=True)
+                return out.getvalue(), "image/png"
+        except Exception as exc:
+            logger.debug("Image resize skipped (%s); using original bytes.", exc)
+            return img_bytes, default_mime
+
     def _parse_image(
         self,
         path: Path,
@@ -511,8 +548,11 @@ class PDFParser:
         resolved_name: str,
         ext: str,
     ) -> ParsedDocument:
-        img_bytes = path.read_bytes()
-        mime_type = MIME_BY_EXTENSION.get(ext, "image/png")
+        raw_bytes = path.read_bytes()
+        default_mime = MIME_BY_EXTENSION.get(ext, "image/png")
+        img_bytes, mime_type = self._resize_image_if_needed(
+            raw_bytes, ext=ext, default_mime=default_mime
+        )
         extracted = ""
         ocr_applied = False
         warnings: list[str] = []
@@ -544,10 +584,16 @@ class PDFParser:
                     ocr_applied = True
                 else:
                     page_warning = sanitize_error_message(
-                        ocr_err or "No text extracted from image.",
+                        ocr_err or "Vision/OCR unavailable; saved placeholder note.",
                         secrets=(self.gemini_api_key,),
                     )
                     warnings.append(page_warning)
+                    stem = Path(resolved_name).stem.replace("_", " ").replace("-", " ").strip() or resolved_name
+                    extracted = (
+                        f"# {stem}\n\n"
+                        f"Uploaded study image `{resolved_name}` under `{subject}`. "
+                        "Text extraction timed out or Vision OCR is unavailable offline."
+                    )
 
         headings = self._extract_headings(extracted)
         primary_heading = headings[0] if headings else Path(resolved_name).stem
@@ -602,7 +648,7 @@ class PDFParser:
             "x-goog-api-key": self.gemini_api_key.strip(),
         }
         last_err = "Gemini Vision request failed."
-        with httpx.Client(timeout=45.0) as client:
+        with httpx.Client(timeout=self.vision_timeout_s) as client:
             for model in self.vision_models:
                 url = (
                     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -630,6 +676,23 @@ class PDFParser:
                         exc, secrets=(self.gemini_api_key,)
                     )
         return "", last_err
+
+    @staticmethod
+    def _extract_fast_text_pages(doc: fitz.Document) -> list[str]:
+        """Fast page-by-page plain text extraction using PyMuPDF page.get_text('text')."""
+        pages_text: list[str] = []
+        for idx in range(len(doc)):
+            raw = doc[idx].get_text("text") or ""
+            lines = [line.strip() for line in raw.splitlines()]
+            formatted: list[str] = []
+            for line in lines:
+                if not line:
+                    if formatted and formatted[-1] != "":
+                        formatted.append("")
+                    continue
+                formatted.append(line)
+            pages_text.append("\n".join(formatted).strip())
+        return pages_text
 
     def _extract_markdown_pages(self, doc: fitz.Document) -> list[str]:
         """Extract markdown page-by-page using PyMuPDF4LLM, preserving exact page alignment."""

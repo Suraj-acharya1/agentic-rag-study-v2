@@ -60,6 +60,7 @@ from app.agent.graph import NOT_FOUND_MESSAGE, AgenticRAGGraph
 from app.auth import (
     SESSION_COOKIE_NAME,
     AuthUser,
+    QdrantUserStore,
     create_access_token,
     extract_display_name,
     get_current_user,
@@ -107,6 +108,7 @@ class UploadResponse(BaseModel):
     warnings: List[str]
     ready_for_chat: bool = True
     indexed_vectors: bool = True
+    status: str = "ready_bm25"
 
 
 class DocumentItem(BaseModel):
@@ -120,6 +122,7 @@ class DocumentItem(BaseModel):
     created_at: str
     ready_for_chat: bool = True
     indexed_vectors: bool = True
+    status: str = "ready_bm25"
 
 
 class SearchTestRequest(BaseModel):
@@ -240,6 +243,7 @@ class UploadJobResponse(BaseModel):
         "queued",
         "parsing",
         "chunking",
+        "ready_bm25",
         "ready_for_chat",
         "indexing",
         "completed",
@@ -408,7 +412,19 @@ def create_app(
         sqlite_store = SQLiteStore(
             cfg.resolved_sqlite_path, database_url=cfg.database_url
         )
-        jwt_secret = resolve_jwt_secret(cfg.jwt_secret, cfg.resolved_data_dir)
+        jwt_seed = "|".join(
+            part
+            for part in (
+                cfg.qdrant_url,
+                cfg.qdrant_api_key,
+                cfg.gemini_api_key,
+                cfg.groq_api_key,
+            )
+            if part
+        )
+        jwt_secret = resolve_jwt_secret(
+            cfg.jwt_secret, cfg.resolved_data_dir, fallback_seed=jwt_seed
+        )
         pdf_parser = parser or PDFParser(
             max_pages=cfg.max_pdf_pages,
             fast_extract_threshold=cfg.fast_pdf_extract_threshold,
@@ -486,6 +502,11 @@ def create_app(
         app.state.settings = cfg
         app.state.jwt_secret = jwt_secret
         app.state.store = sqlite_store
+        app.state.qdrant_user_store = (
+            QdrantUserStore(indexer.client)
+            if cfg.qdrant_mode.strip().lower() == "cloud"
+            else None
+        )
         app.state.parser = pdf_parser
         app.state.chunker = chunker
         app.state.indexer = indexer
@@ -616,13 +637,26 @@ def create_app(
         payload: AuthRequest,
     ) -> AuthSessionResponse:
         store: SQLiteStore = app.state.store
+        qdrant_user_store: Optional[QdrantUserStore] = app.state.qdrant_user_store
         try:
             clean_email = normalize_email(payload.email)
             pw_hash = hash_password(payload.password)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        if store.get_user_by_email(clean_email) is not None:
+        existing = store.get_user_by_email(clean_email)
+        if existing is None and qdrant_user_store is not None:
+            remote = qdrant_user_store.get_user_by_email(clean_email)
+            if remote is not None:
+                existing = store.upsert_user(
+                    user_id=remote["user_id"],
+                    email=remote["email"],
+                    display_name=remote["display_name"],
+                    password_hash=remote["password_hash"],
+                    created_at=remote["created_at"],
+                )
+
+        if existing is not None:
             raise HTTPException(
                 status_code=409,
                 detail="An account with this email already exists. Please sign in.",
@@ -636,6 +670,18 @@ def create_app(
             display_name=display_name,
             password_hash=pw_hash,
         )
+        if qdrant_user_store is not None:
+            try:
+                qdrant_user_store.upsert_user(
+                    user_id=created.user_id,
+                    email=created.email,
+                    display_name=created.display_name,
+                    password_hash=created.password_hash,
+                    created_at=created.created_at,
+                )
+            except Exception as exc:
+                logger.warning("Failed syncing new user to Qdrant Cloud (%s)", exc)
+
         auth_user = AuthUser(
             user_id=created.user_id,
             email=created.email,
@@ -666,16 +712,33 @@ def create_app(
         payload: AuthRequest,
     ) -> AuthSessionResponse:
         store: SQLiteStore = app.state.store
+        qdrant_user_store: Optional[QdrantUserStore] = app.state.qdrant_user_store
         try:
             clean_email = normalize_email(payload.email)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         user_row = store.get_user_by_email(clean_email)
-        if user_row is None or not verify_password(payload.password, user_row.password_hash):
+        if user_row is None and qdrant_user_store is not None:
+            remote = qdrant_user_store.get_user_by_email(clean_email)
+            if remote is not None:
+                user_row = store.upsert_user(
+                    user_id=remote["user_id"],
+                    email=remote["email"],
+                    display_name=remote["display_name"],
+                    password_hash=remote["password_hash"],
+                    created_at=remote["created_at"],
+                )
+
+        if user_row is None:
             raise HTTPException(
                 status_code=401,
-                detail="Invalid email or password.",
+                detail="No account found for this email — please click Create Account",
+            )
+        if not verify_password(payload.password, user_row.password_hash):
+            raise HTTPException(
+                status_code=401,
+                detail="Incorrect password. Please try again.",
             )
 
         auth_user = AuthUser(
@@ -753,6 +816,7 @@ def create_app(
             user_id=user_id,
             ready_for_chat=True,
             indexed_vectors=False,
+            status="ready_bm25",
         )
         store.save_parent_chunks(chunked.parents, user_id=user_id)
         store.save_child_chunks(chunked.children, user_id=user_id)
@@ -775,6 +839,7 @@ def create_app(
             warnings=parsed.warnings,
             ready_for_chat=True,
             indexed_vectors=False,
+            status="ready_bm25",
         )
         return chunked.children, stage1_resp
 
@@ -793,6 +858,7 @@ def create_app(
             user_id=user_id,
             ready_for_chat=True,
             indexed_vectors=True,
+            status="indexed",
         )
 
     def _ingest_sync(
@@ -815,7 +881,13 @@ def create_app(
         if on_stage:
             on_stage("indexing", f"Indexing {len(children)} chunks…", 75, True, False)
         _ingest_stage2_vectors(doc_id=doc_id, user_id=user_id, children=children)
-        return UploadResponse(**{**stage1_resp.model_dump(), "indexed_vectors": True})
+        return UploadResponse(
+            **{
+                **stage1_resp.model_dump(),
+                "indexed_vectors": True,
+                "status": "indexed",
+            }
+        )
 
     async def _run_background_upload(
         *,
@@ -848,6 +920,10 @@ def create_app(
                 },
             )
 
+        stage1_done = False
+        stage1_resp: Optional[UploadResponse] = None
+        children: Any = ()
+
         try:
             async with app.state.upload_semaphore:
                 children, stage1_resp = await asyncio.to_thread(
@@ -859,39 +935,18 @@ def create_app(
                     clean_subject=clean_subject,
                     on_stage=_on_stage,
                 )
+            stage1_done = True
 
-            # Document is IMMEDIATELY queryable via /chat & visible in /documents right after Stage 1!
+            # Mark immediately ready_bm25 so user can chat in <0.5s while Qdrant embeds run in background
             _publish_job_update(
                 job_id,
                 {
-                    "status": "ready_for_chat",
+                    "status": "ready_bm25",
                     "stage": "Ready for chat! Indexing vectors in background…",
                     "progress": 60,
                     "ready_for_chat": True,
                     "indexed_vectors": False,
                     "result": stage1_resp.model_dump(),
-                    "error": None,
-                },
-            )
-
-            # Stage 2 runs non-blocking without holding upload_semaphore
-            await asyncio.to_thread(
-                _ingest_stage2_vectors,
-                doc_id=doc_id,
-                user_id=user_id,
-                children=children,
-            )
-            final_resp = stage1_resp.model_dump()
-            final_resp["indexed_vectors"] = True
-            _publish_job_update(
-                job_id,
-                {
-                    "status": "completed",
-                    "stage": "Indexed cleanly",
-                    "progress": 100,
-                    "ready_for_chat": True,
-                    "indexed_vectors": True,
-                    "result": final_resp,
                     "error": None,
                 },
             )
@@ -910,40 +965,63 @@ def create_app(
                     "error": sanitize_error_message(exc, secrets=_secrets_tuple()),
                 },
             )
+            return
         except Exception as exc:
-            # If Stage 1 already succeeded and only Stage 2 failed, keep doc usable via SQLite + BM25!
-            existing_doc = store.get_document(doc_id, user_id=user_id)
-            safe_err = sanitize_error_message(
-                f"Ingestion failed: {exc}", secrets=_secrets_tuple()
+            store.delete_document(doc_id, user_id=user_id)
+            if file_path.exists():
+                file_path.unlink(missing_ok=True)
+            _publish_job_update(
+                job_id,
+                {
+                    "status": "failed",
+                    "stage": "Failed",
+                    "progress": 100,
+                    "ready_for_chat": False,
+                    "indexed_vectors": False,
+                    "error": sanitize_error_message(
+                        f"Ingestion failed: {exc}", secrets=_secrets_tuple()
+                    ),
+                },
             )
-            if existing_doc is not None and existing_doc.ready_for_chat:
-                logger.warning("Stage 2 vector indexing degraded for %s: %s", doc_id, safe_err)
-                _publish_job_update(
-                    job_id,
-                    {
-                        "status": "completed",
-                        "stage": "Ready for chat (BM25/Full-Doc active; vector index skipped)",
-                        "progress": 100,
-                        "ready_for_chat": True,
-                        "indexed_vectors": False,
-                        "error": safe_err,
-                    },
-                )
-            else:
-                store.delete_document(doc_id, user_id=user_id)
-                if file_path.exists():
-                    file_path.unlink(missing_ok=True)
-                _publish_job_update(
-                    job_id,
-                    {
-                        "status": "failed",
-                        "stage": "Failed",
-                        "progress": 100,
-                        "ready_for_chat": False,
-                        "indexed_vectors": False,
-                        "error": safe_err,
-                    },
-                )
+            return
+
+        if not stage1_done or stage1_resp is None:
+            return
+
+        # Stage 2 runs non-blocking with strict try/except/finally so UI "Indexing..." never hangs
+        stage2_ok = False
+        stage2_err: Optional[str] = None
+        try:
+            await asyncio.to_thread(
+                _ingest_stage2_vectors,
+                doc_id=doc_id,
+                user_id=user_id,
+                children=children,
+            )
+            stage2_ok = True
+        except Exception as exc:
+            stage2_err = sanitize_error_message(
+                f"Vector indexing deferred: {exc}", secrets=_secrets_tuple()
+            )
+            logger.warning("Stage 2 vector indexing degraded for %s: %s", doc_id, stage2_err)
+        finally:
+            final_resp = stage1_resp.model_dump()
+            final_resp["indexed_vectors"] = stage2_ok
+            final_resp["status"] = "indexed" if stage2_ok else "ready_bm25"
+            _publish_job_update(
+                job_id,
+                {
+                    "status": "completed",
+                    "stage": "Indexed cleanly"
+                    if stage2_ok
+                    else "Ready for chat (BM25/Full-Doc active)",
+                    "progress": 100,
+                    "ready_for_chat": True,
+                    "indexed_vectors": stage2_ok,
+                    "result": final_resp,
+                    "error": stage2_err,
+                },
+            )
 
     @app.post("/upload")
     async def upload_pdf(
@@ -1230,6 +1308,7 @@ def create_app(
                 created_at=d.created_at,
                 ready_for_chat=d.ready_for_chat,
                 indexed_vectors=d.indexed_vectors,
+                status=d.status,
             )
             for d in docs
         ]

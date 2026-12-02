@@ -14,6 +14,8 @@ LLMMode = Literal["auto", "cloud", "offline"]
 ModelTier = Literal["fast", "smart"]
 ProviderPreference = Literal["auto", "groq", "gemini", "ollama"]
 
+GROQ_HIGH_TPM_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+
 _PLACEHOLDER_KEYS = {
     "",
     "your_groq_api_key_here",
@@ -115,6 +117,92 @@ def sanitize_error_message(
     return text
 
 
+def format_friendly_llm_error(
+    raw: Any,
+    secrets: Sequence[Optional[str]] = (),
+) -> str:
+    """
+    Convert verbose provider JSON/tracebacks into a crisp, 1-line user-friendly message
+    with zero leaked keys or raw stack traces.
+    """
+    cleaned = sanitize_error_message(raw, secrets=secrets)
+    lowered = cleaned.lower()
+    if "no configured llm providers" in lowered:
+        return "No AI provider is configured yet — add a Groq or Gemini key or enable Offline Ollama mode."
+    if "413" in lowered or "payload too large" in lowered or "request too large" in lowered or "tokens per minute" in lowered:
+        return "Your study context was too large for the free token limit — try asking about a single topic or subject."
+    if "429" in lowered or "rate limit" in lowered or "too many requests" in lowered:
+        return "The AI provider is temporarily rate-limited — please wait a few seconds and try again."
+    if "timed out" in lowered or "timeout" in lowered or "connect" in lowered:
+        return "Could not reach the AI provider in time — check your network connection or try again shortly."
+    return "The AI service encountered a temporary error — please retry in a moment."
+
+
+def _is_http_413_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status == 413:
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "413",
+            "payload too large",
+            "request entity too large",
+            "request too large",
+            "tokens per minute",
+            "reduce your message",
+        )
+    )
+
+
+def _is_http_429_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status == 429:
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("429", "rate limit", "ratelimit", "too many requests")
+    )
+
+
+def _trim_messages_for_budget(
+    messages: Sequence[dict[str, str]],
+    max_chars: int = 14000,
+) -> list[dict[str, str]]:
+    """
+    Trim oversized prompt context down to `max_chars` (14,000 chars ~ 3,500 tokens)
+    while keeping the system prompt and the user's actual question intact.
+    """
+    copied = [
+        {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+        for m in messages
+    ]
+    total = sum(len(m["content"]) for m in copied)
+    if total <= max_chars or not copied:
+        return copied
+
+    # Preserve non-final system message (cap lightly at 2,200 chars) and spend remaining budget on final prompt
+    budget = max(2000, max_chars)
+    for idx in range(len(copied) - 1):
+        cap = min(2200, max(400, budget // 3))
+        if len(copied[idx]["content"]) > cap:
+            copied[idx]["content"] = copied[idx]["content"][:cap]
+        budget -= len(copied[idx]["content"])
+
+    last = copied[-1]["content"]
+    keep_len = max(1200, budget)
+    if len(last) > keep_len:
+        # Preserve trailing user question (~1200 chars) and leading sources within budget
+        tail_len = min(1200, keep_len // 3)
+        head_len = max(400, keep_len - tail_len - 48)
+        copied[-1]["content"] = (
+            f"{last[:head_len]}\n...[context trimmed to fit token limit]...\n{last[-tail_len:]}"
+        )
+    return copied
+
+
 def _is_fallback_error(exc: Exception) -> bool:
     """Return True if an exception should trigger fallback to the next model/provider."""
     if isinstance(
@@ -133,14 +221,21 @@ def _is_fallback_error(exc: Exception) -> bool:
         return True
 
     status = getattr(exc, "status_code", None)
-    if status in {400, 401, 403, 404, 408, 422, 429, 500, 502, 503, 504}:
+    if status in {400, 401, 403, 404, 408, 413, 422, 429, 500, 502, 503, 504}:
         return True
 
     msg = str(exc).lower()
     return any(
         token in msg
         for token in (
+            "413",
             "429",
+            "payload too large",
+            "request entity too large",
+            "request too large",
+            "tokens per minute",
+            "tpm",
+            "reduce your message",
             "rate limit",
             "ratelimit",
             "too many requests",
@@ -199,12 +294,9 @@ def _extract_completion_text(response: Any) -> str:
 
 class LLMRouter:
     """
-    Direct async httpx OpenAI-compatible LLM router with automatic fallback.
-
-    Modes:
-      - auto:    Groq -> Gemini -> Ollama
-      - cloud:   Groq -> Gemini
-      - offline: Ollama only
+    Direct async httpx OpenAI-compatible LLM router with automatic fallback,
+    HTTP 413 14k-char trim retry + Llama-4-Scout (30k TPM) failover before Gemini,
+    and clean 1-line friendly errors.
     """
 
     def __init__(
@@ -314,6 +406,52 @@ class LLMRouter:
             headers["Authorization"] = f"Bearer {target.api_key}"
         return headers
 
+    def _enqueue_groq_recovery(
+        self,
+        *,
+        exc: Exception,
+        target: ModelTarget,
+        queue: list[ModelTarget],
+        active_messages: list[dict[str, str]],
+        original_messages: Sequence[dict[str, str]],
+        trimmed_413_done: bool,
+        scout_injected: bool,
+    ) -> tuple[list[dict[str, str]], bool, bool]:
+        """
+        Handle Groq HTTP 413 (trim once to 14,000 chars + route to Llama-4-Scout 30k TPM)
+        and HTTP 429 (failover to Llama-4-Scout before Gemini).
+        """
+        if target.provider != "groq":
+            return active_messages, trimmed_413_done, scout_injected
+
+        is_413 = _is_http_413_error(exc)
+        is_429 = _is_http_429_error(exc)
+        next_msgs = active_messages
+
+        if is_413 and not trimmed_413_done:
+            next_msgs = _trim_messages_for_budget(original_messages, max_chars=14000)
+            trimmed_413_done = True
+            if target.model == GROQ_HIGH_TPM_MODEL:
+                queue.insert(0, target)
+                return next_msgs, trimmed_413_done, scout_injected
+
+        if (is_413 or is_429) and not scout_injected and target.model != GROQ_HIGH_TPM_MODEL:
+            queue.insert(
+                0,
+                ModelTarget(
+                    provider="groq",
+                    model=GROQ_HIGH_TPM_MODEL,
+                    endpoint=GROQ_ENDPOINT,
+                    api_key=target.api_key or self.groq_api_key,
+                ),
+            )
+            scout_injected = True
+            if is_413 and not trimmed_413_done:
+                next_msgs = _trim_messages_for_budget(original_messages, max_chars=14000)
+                trimmed_413_done = True
+
+        return next_msgs, trimmed_413_done, scout_injected
+
     async def acomplete(
         self,
         messages: Sequence[dict[str, str]],
@@ -330,14 +468,24 @@ class LLMRouter:
         )
         if not targets:
             raise LLMRouterError(
-                f"No configured LLM providers available for mode='{mode or self.default_mode}'."
+                format_friendly_llm_error(
+                    f"No configured LLM providers available for mode='{mode or self.default_mode}'."
+                )
             )
 
+        queue = list(targets)
+        active_messages = [dict(m) for m in messages]
+        trimmed_413_done = False
+        scout_injected = any(
+            t.provider == "groq" and t.model == GROQ_HIGH_TPM_MODEL for t in targets
+        )
         errors: list[str] = []
-        for target in targets:
+
+        while queue:
+            target = queue.pop(0)
             payload = {
                 "model": target.model,
-                "messages": list(messages),
+                "messages": list(active_messages),
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "stream": False,
@@ -347,7 +495,7 @@ class LLMRouter:
                 if self._acompletion_fn is not None:
                     response = await self._acompletion_fn(
                         model=target.display_name,
-                        messages=list(messages),
+                        messages=list(active_messages),
                         temperature=temperature,
                         max_tokens=max_tokens,
                         timeout=self.timeout,
@@ -384,16 +532,32 @@ class LLMRouter:
                     exc, secrets=(self.groq_api_key, self.gemini_api_key)
                 )
                 errors.append(f"{target.display_name}: {safe_err}")
+                active_messages, trimmed_413_done, scout_injected = (
+                    self._enqueue_groq_recovery(
+                        exc=exc,
+                        target=target,
+                        queue=queue,
+                        active_messages=active_messages,
+                        original_messages=messages,
+                        trimmed_413_done=trimmed_413_done,
+                        scout_injected=scout_injected,
+                    )
+                )
                 if _is_fallback_error(exc):
                     logger.warning(
                         "LLM fallback triggered on %s: %s", target.display_name, safe_err
                     )
                     continue
-                raise RuntimeError(safe_err) from exc
+                raise RuntimeError(
+                    format_friendly_llm_error(
+                        safe_err, secrets=(self.groq_api_key, self.gemini_api_key)
+                    )
+                ) from exc
 
         raise LLMRouterError(
-            f"All providers failed for tier='{tier}', mode='{mode or self.default_mode}': "
-            + " | ".join(errors)
+            format_friendly_llm_error(
+                " | ".join(errors), secrets=(self.groq_api_key, self.gemini_api_key)
+            )
         )
 
     async def astream(
@@ -412,15 +576,25 @@ class LLMRouter:
         )
         if not targets:
             raise LLMRouterError(
-                f"No configured LLM providers available for mode='{mode or self.default_mode}'."
+                format_friendly_llm_error(
+                    f"No configured LLM providers available for mode='{mode or self.default_mode}'."
+                )
             )
 
+        queue = list(targets)
+        active_messages = [dict(m) for m in messages]
+        trimmed_413_done = False
+        scout_injected = any(
+            t.provider == "groq" and t.model == GROQ_HIGH_TPM_MODEL for t in targets
+        )
         errors: list[str] = []
-        for target in targets:
+
+        while queue:
+            target = queue.pop(0)
             emitted_any = False
             payload = {
                 "model": target.model,
-                "messages": list(messages),
+                "messages": list(active_messages),
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "stream": True,
@@ -430,7 +604,7 @@ class LLMRouter:
                 if self._acompletion_fn is not None:
                     stream_resp = await self._acompletion_fn(
                         model=target.display_name,
-                        messages=list(messages),
+                        messages=list(active_messages),
                         temperature=temperature,
                         max_tokens=max_tokens,
                         timeout=self.timeout,
@@ -510,6 +684,18 @@ class LLMRouter:
                     exc, secrets=(self.groq_api_key, self.gemini_api_key)
                 )
                 errors.append(f"{target.display_name}: {safe_err}")
+                if not emitted_any:
+                    active_messages, trimmed_413_done, scout_injected = (
+                        self._enqueue_groq_recovery(
+                            exc=exc,
+                            target=target,
+                            queue=queue,
+                            active_messages=active_messages,
+                            original_messages=messages,
+                            trimmed_413_done=trimmed_413_done,
+                            scout_injected=scout_injected,
+                        )
+                    )
                 if not emitted_any and _is_fallback_error(exc):
                     logger.warning(
                         "LLM stream fallback triggered on %s: %s",
@@ -517,9 +703,14 @@ class LLMRouter:
                         safe_err,
                     )
                     continue
-                raise RuntimeError(safe_err) from exc
+                raise RuntimeError(
+                    format_friendly_llm_error(
+                        safe_err, secrets=(self.groq_api_key, self.gemini_api_key)
+                    )
+                ) from exc
 
         raise LLMRouterError(
-            f"All streaming providers failed for tier='{tier}', mode='{mode or self.default_mode}': "
-            + " | ".join(errors)
+            format_friendly_llm_error(
+                " | ".join(errors), secrets=(self.groq_api_key, self.gemini_api_key)
+            )
         )

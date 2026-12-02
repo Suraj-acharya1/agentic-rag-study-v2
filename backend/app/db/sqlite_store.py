@@ -35,6 +35,7 @@ class DocumentRecord:
     user_id: str = "default"
     ready_for_chat: bool = True
     indexed_vectors: bool = True
+    status: str = "ready_bm25"
 
 
 @dataclass
@@ -151,6 +152,7 @@ class SQLiteStore:
                     warnings TEXT NOT NULL DEFAULT '[]',
                     ready_for_chat INTEGER NOT NULL DEFAULT 1,
                     indexed_vectors INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'ready_bm25',
                     created_at TEXT NOT NULL
                 );
 
@@ -301,6 +303,7 @@ class SQLiteStore:
                 self._ensure_column(conn, tbl, "user_id", "TEXT NOT NULL DEFAULT 'default'")
             self._ensure_column(conn, "documents", "ready_for_chat", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "documents", "indexed_vectors", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "documents", "status", "TEXT NOT NULL DEFAULT 'ready_bm25'")
 
             conn.executescript(
                 """
@@ -328,6 +331,7 @@ class SQLiteStore:
         display_name: str,
         password_hash: str,
     ) -> UserRecord:
+        clean_email = (email or "").strip().lower()
         created_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -335,14 +339,45 @@ class SQLiteStore:
                 INSERT INTO users (user_id, email, display_name, password_hash, created_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (user_id, email, display_name, password_hash, created_at),
+                (user_id, clean_email, display_name, password_hash, created_at),
             )
         return UserRecord(
             user_id=user_id,
-            email=email,
+            email=clean_email,
             display_name=display_name,
             password_hash=password_hash,
             created_at=created_at,
+        )
+
+    def upsert_user(
+        self,
+        *,
+        user_id: str,
+        email: str,
+        display_name: str,
+        password_hash: str,
+        created_at: Optional[str] = None,
+    ) -> UserRecord:
+        clean_email = (email or "").strip().lower()
+        ts = (created_at or "").strip() or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (user_id, email, display_name, password_hash, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    display_name = excluded.display_name,
+                    password_hash = excluded.password_hash
+                """,
+                (user_id, clean_email, display_name, password_hash, ts),
+            )
+        return UserRecord(
+            user_id=user_id,
+            email=clean_email,
+            display_name=display_name,
+            password_hash=password_hash,
+            created_at=ts,
         )
 
     def get_user_by_email(self, email: str) -> Optional[UserRecord]:
@@ -393,6 +428,7 @@ class SQLiteStore:
         user_id: str = "default",
         ready_for_chat: bool = True,
         indexed_vectors: bool = True,
+        status: str = "ready_bm25",
     ) -> DocumentRecord:
         created_at = datetime.now(timezone.utc).isoformat()
         scanned_list = list(scanned_pages)
@@ -411,8 +447,8 @@ class SQLiteStore:
                 """
                 INSERT INTO documents (
                     doc_id, user_id, file_name, subject, file_path, page_count,
-                    scanned_pages, ocr_pages, warnings, ready_for_chat, indexed_vectors, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    scanned_pages, ocr_pages, warnings, ready_for_chat, indexed_vectors, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc_id,
@@ -426,6 +462,7 @@ class SQLiteStore:
                     json.dumps(warnings_list),
                     1 if ready_for_chat else 0,
                     1 if indexed_vectors else 0,
+                    status,
                     created_at,
                 ),
             )
@@ -443,6 +480,7 @@ class SQLiteStore:
             user_id=user_id,
             ready_for_chat=ready_for_chat,
             indexed_vectors=indexed_vectors,
+            status=status,
         )
 
     def mark_document_indexed(
@@ -452,25 +490,26 @@ class SQLiteStore:
         *,
         ready_for_chat: bool = True,
         indexed_vectors: bool = True,
+        status: str = "indexed",
     ) -> None:
         with self._connect() as conn:
             if user_id:
                 conn.execute(
                     """
                     UPDATE documents
-                    SET ready_for_chat = ?, indexed_vectors = ?
+                    SET ready_for_chat = ?, indexed_vectors = ?, status = ?
                     WHERE doc_id = ? AND user_id = ?
                     """,
-                    (1 if ready_for_chat else 0, 1 if indexed_vectors else 0, doc_id, user_id),
+                    (1 if ready_for_chat else 0, 1 if indexed_vectors else 0, status, doc_id, user_id),
                 )
             else:
                 conn.execute(
                     """
                     UPDATE documents
-                    SET ready_for_chat = ?, indexed_vectors = ?
+                    SET ready_for_chat = ?, indexed_vectors = ?, status = ?
                     WHERE doc_id = ?
                     """,
-                    (1 if ready_for_chat else 0, 1 if indexed_vectors else 0, doc_id),
+                    (1 if ready_for_chat else 0, 1 if indexed_vectors else 0, status, doc_id),
                 )
 
     def get_scoped_char_count(
@@ -1782,6 +1821,7 @@ class SQLiteStore:
             user_id=str(row["user_id"]) if "user_id" in keys else "default",
             ready_for_chat=bool(row["ready_for_chat"]) if "ready_for_chat" in keys else True,
             indexed_vectors=bool(row["indexed_vectors"]) if "indexed_vectors" in keys else True,
+            status=str(row["status"]) if "status" in keys and row["status"] else "ready_bm25",
         )
 
     @staticmethod

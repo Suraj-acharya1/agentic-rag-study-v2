@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     reranker_candidate_k: int = 15
     reranker_top_k: int = 8
     fast_full_doc_max_pages: int = 20
-    fast_full_doc_max_chars: int = 55000
+    fast_full_doc_max_chars: int = 20000
     retrieval_timeout_s: float = 10.0
     max_crag_retries: int = 2
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"

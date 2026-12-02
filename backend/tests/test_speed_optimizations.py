@@ -74,7 +74,7 @@ def test_55_slide_pptx_character_fast_path_and_two_stage_upload(tmp_path: Path) 
         auth_required=False,
     )
     assert settings.enable_reranker is False
-    assert settings.fast_full_doc_max_chars == 55000
+    assert settings.fast_full_doc_max_chars == 20000
 
     app = create_app(
         settings=settings,

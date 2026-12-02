@@ -27,6 +27,7 @@ export interface DocumentItem {
   created_at: string;
   ready_for_chat?: boolean;
   indexed_vectors?: boolean;
+  status?: string;
 }
 
 export interface UploadResponse {
@@ -41,6 +42,7 @@ export interface UploadResponse {
   warnings: string[];
   ready_for_chat?: boolean;
   indexed_vectors?: boolean;
+  status?: string;
 }
 
 export interface UploadJobStatus {
@@ -52,6 +54,7 @@ export interface UploadJobStatus {
     | "queued"
     | "parsing"
     | "chunking"
+    | "ready_bm25"
     | "ready_for_chat"
     | "indexing"
     | "completed"

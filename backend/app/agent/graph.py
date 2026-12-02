@@ -15,6 +15,7 @@ from app.agent.llm_router import (
     ProviderPreference,
     _is_configured_key,
     _is_fallback_error,
+    format_friendly_llm_error,
     sanitize_error_message,
 )
 from app.db.sqlite_store import SQLiteStore
@@ -104,18 +105,26 @@ def _parse_json_list(text: str) -> Optional[list[str]]:
     return None
 
 
-def format_sources_xml(passages: list[RerankedPassage]) -> tuple[str, list[dict[str, Any]]]:
-    """Wrap parent passages in <source id="..." file="..." page="..."> XML tags."""
+def format_sources_xml(
+    passages: list[RerankedPassage],
+    max_total_chars: int = 20000,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Wrap parent passages in <source id="..." file="..." page="..."> XML tags within token budget."""
     blocks: list[str] = []
     citations: list[dict[str, Any]] = []
+    remaining_budget = max(2000, int(max_total_chars))
     for idx, passage in enumerate(passages, start=1):
+        if remaining_budget <= 120:
+            break
         safe_file = passage.file_name.replace('"', "'")
         safe_subject = passage.subject.replace('"', "'")
         safe_heading = passage.section_heading.replace('"', "'")
+        body_text = passage.parent_text[:remaining_budget]
+        remaining_budget -= len(body_text)
         blocks.append(
             f'<source id="{idx}" file="{safe_file}" page="{passage.page_number}" '
             f'subject="{safe_subject}" heading="{safe_heading}">\n'
-            f"{passage.parent_text}\n"
+            f"{body_text}\n"
             f"</source>"
         )
         snippet = passage.child_text.strip()
@@ -156,7 +165,7 @@ class AgenticRAGGraph:
         rerank_top_k: int = 8,
         max_retries: int = 2,
         fast_full_doc_max_pages: int = 20,
-        fast_full_doc_max_chars: int = 55000,
+        fast_full_doc_max_chars: int = 20000,
         retrieval_timeout_s: float = 10.0,
         enable_llm_rerank: bool = True,
     ) -> None:
@@ -919,7 +928,12 @@ class AgenticRAGGraph:
                 "model_used": None,
             }
 
-        xml_sources, citations = format_sources_xml(passages) if passages else ("", [])
+        context_budget = self.fast_full_doc_max_chars if self.fast_full_doc_max_chars > 0 else 20000
+        xml_sources, citations = (
+            format_sources_xml(passages, max_total_chars=min(context_budget, 20000))
+            if passages
+            else ("", [])
+        )
         study_mode = state.get("study_mode", "study")
         if study_mode == "exam":
             style_instruction = (
@@ -1135,7 +1149,7 @@ class AgenticRAGGraph:
                 )
             except Exception as exc:
                 logger.exception("Agent stream failed")
-                safe_detail = sanitize_error_message(
+                safe_detail = format_friendly_llm_error(
                     exc,
                     secrets=(
                         getattr(self.llm_router, "groq_api_key", None),

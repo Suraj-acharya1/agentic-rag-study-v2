@@ -150,6 +150,7 @@ def test_llm_router_modes_and_429_fallback() -> None:
         )
     assert calls == [
         "groq/openai/gpt-oss-20b",
+        "groq/meta-llama/llama-4-scout-17b-16e-instruct",
         "gemini/gemini-3.5-flash-lite",
         "gemini/gemini-3.8-flash",
     ]
@@ -212,9 +213,10 @@ def test_httpx_direct_streaming_and_http_fallback() -> None:
     assert models == ["gemini/gemini-3.8-flash", "gemini/gemini-3.8-flash"]
     assert seen_urls == [
         "https://api.groq.com/openai/v1/chat/completions",
+        "https://api.groq.com/openai/v1/chat/completions",
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     ]
-    assert seen_max_tokens == [4096, 4096]
+    assert seen_max_tokens == [4096, 4096, 4096]
 
 
 def test_cross_encoder_reranker_hydrates_parent_and_respects_toggle(tmp_path: Path) -> None:
@@ -877,7 +879,7 @@ def test_20_page_fast_path_and_simple_query_skips_decomposer(tmp_path: Path) -> 
         auth_required=False,
     )
     assert settings.fast_full_doc_max_pages == 20
-    assert settings.fast_full_doc_max_chars == 55000
+    assert settings.fast_full_doc_max_chars == 20000
     assert settings.enable_reranker is False
     assert settings.reranker_candidate_k == 15
     assert settings.reranker_top_k == 8
